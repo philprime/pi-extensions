@@ -3802,6 +3802,81 @@ describe("safe signing, documentation, GitHub kit, and OpenSSL inspection", () =
 	});
 });
 
+describe("apple-docs read-only permissions", () => {
+	for (const command of [
+		"apple-docs support view --path help/app-store-connect/reference/in-app-purchases-and-subscriptions/in-app-purchase-information --agent",
+		"apple-docs support view '--path=help/app-store-connect/configure-in-app-purchase-settings/turn-on-family-sharing-for-in-app-purchases' --agent --json",
+		"apple-docs support view --path support/fee-waiver --path=xcode/system-requirements --agent --agent",
+		"apple-docs --verbose support view --path support/fee-waiver --non-interactive",
+		"apple-docs support articles list --category membership --agent",
+		"apple-docs support guides list --json",
+		"apple-docs support guides contents --name=app-store-connect --agent",
+		"apple-docs support glossary list --query 'in-app purchase' --agent",
+		"apple-docs support glossary view --term 'Family Sharing' --agent",
+		"apple-docs support terms list --category guidelines --agent",
+		"apple-docs support terms view --name apple-developer-program-license-agreement --agent",
+		"apple-docs support --help",
+		"apple-docs support view -h",
+		"apple-docs support guides contents --help",
+		"apple-docs support guides list --agent | head -20",
+	]) {
+		test(`allows without project rules: ${command}`, async () => {
+			const { result, selectCalls } = await invoke(command, createProject([]));
+			assert.equal(result, undefined);
+			assert.deepEqual(selectCalls, []);
+		});
+	}
+
+	for (const command of [
+		"apple-docs support view --path support/fee-waiver --output result.md",
+		"apple-docs support view --path support/fee-waiver --output=result.md",
+		"apple-docs support view --path support/fee-waiver --agent --unknown",
+		"apple-docs support view --path support/fee-waiver --path --output=result.md",
+		"apple-docs support view --path support/fee-waiver @options.txt",
+		"apple-docs support view --path $DOC_PATH --agent",
+		"apple-docs support view --path support/* --agent",
+		"apple-docs support view --path $(cat path.txt) --agent",
+		"apple-docs support download --path support/fee-waiver",
+		"apple-docs support terms accept --name agreement",
+		"apple-docs types view URLSession --technology Foundation --output=result.md",
+		"apple-docs types search URLSession --technology Foundation --unknown",
+		"apple-docs technologies list --output=result.json",
+		"apple-docs agent skills get apple-docs --dir .agents",
+	]) {
+		for (const rules of [[], ["apple-docs *", "apple-docs support view *"]]) {
+			test(`requires approval (${rules.length ? "broad rules" : "defaults"}): ${command}`, async () => {
+				const { result, selectCalls } = await invoke(
+					command,
+					createProject(rules),
+				);
+				assert.deepEqual(result, { block: true, reason: "Blocked by user" });
+				assert.equal(selectCalls.length, 1);
+			});
+		}
+	}
+
+	test("only prompts for the unsafe stage of a compound", async () => {
+		const { result, selectCalls } = await invoke(
+			"apple-docs support guides list --agent && apple-docs cache clean",
+			createProject(["apple-docs *"]),
+		);
+		assert.deepEqual(result, { block: true, reason: "Blocked by user" });
+		assert.equal(selectCalls.length, 1);
+		assert.match(selectCalls[0].message, /apple-docs cache clean/);
+	});
+
+	test("explicit denies override support defaults", async () => {
+		const cwd = createProject([]);
+		writePiPermissions(cwd, { deny: ["Bash(apple-docs support view *)"] });
+		const { result, selectCalls } = await invoke(
+			"apple-docs support view --path support/fee-waiver --agent",
+			cwd,
+		);
+		assert.equal((result as { block: boolean }).block, true);
+		assert.deepEqual(selectCalls, []);
+	});
+});
+
 test("auto-allows Sentry docs without a project rule", async () => {
 	const projectDirectory = createProject([]);
 

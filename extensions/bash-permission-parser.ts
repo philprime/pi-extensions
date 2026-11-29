@@ -15,6 +15,14 @@ const RESEARCH_CLI_ALLOW_RULES = [
 	"apple-docs types list:*",
 	"apple-docs types search:*",
 	"apple-docs types view:*",
+	"apple-docs support view:*",
+	"apple-docs support articles list:*",
+	"apple-docs support guides list:*",
+	"apple-docs support guides contents:*",
+	"apple-docs support glossary list:*",
+	"apple-docs support glossary view:*",
+	"apple-docs support terms list:*",
+	"apple-docs support terms view:*",
 	"apple-docs agent skills list:*",
 	"apple-docs agent skills get:*",
 	"gh kit --help",
@@ -677,6 +685,68 @@ function isReadOnlyResearchCliHelpCommand(words: string[]): boolean {
 		const prefix = rule.replace(/(?::\*| --help| -h)$/, "");
 		return prefix === command || prefix.startsWith(`${command} `);
 	});
+}
+
+function isReadOnlyAppleDocsCommand(command: string): boolean {
+	const words = literalLintWords(command);
+	if (!words || words[0] !== "apple-docs") return false;
+	if (words.some((word) => word.startsWith("@"))) return false;
+	while (words[1] === "--verbose") words.splice(1, 1);
+	if (
+		(words.length === 2 && ["-h", "--help", "--version"].includes(words[1])) ||
+		isReadOnlyResearchCliHelpCommand(words)
+	)
+		return true;
+	if (words[1] === "help")
+		return words.slice(2).every((word) => /^[a-z][a-z-]*$/.test(word));
+
+	const flags = ["--verbose", "--version", "-h", "--help"];
+	if (words.slice(1, 3).join(" ") === "agent skills") {
+		return (
+			["list", "get"].includes(words[3]) &&
+			hasOnlyInspectionOptions(words.slice(4), flags, {}, words[3] === "get")
+		);
+	}
+	flags.push("--agent", "--json", "--non-interactive");
+	if (words[1] === "technologies" && words[2] === "list")
+		return hasOnlyInspectionOptions(words.slice(3), flags, {}, false);
+	if (words[1] === "types")
+		return (
+			["list", "search", "view"].includes(words[2]) &&
+			hasOnlyInspectionOptions(
+				words.slice(3),
+				flags,
+				{ "--technology": null },
+				words[2] !== "list",
+			)
+		);
+	if (words[1] !== "support") return false;
+	if (words[2] === "view")
+		return hasOnlyInspectionOptions(
+			words.slice(3),
+			flags,
+			{ "--path": null },
+			false,
+		);
+	const supportOptions: Record<string, Record<string, null>> = {
+		"articles list": { "--category": null },
+		"guides list": {},
+		"guides contents": { "--name": null },
+		"glossary list": { "--query": null },
+		"glossary view": { "--term": null },
+		"terms list": { "--category": null },
+		"terms view": { "--name": null },
+	};
+	const subcommand = words.slice(2, 4).join(" ");
+	return (
+		Object.hasOwn(supportOptions, subcommand) &&
+		hasOnlyInspectionOptions(
+			words.slice(4),
+			flags,
+			supportOptions[subcommand],
+			false,
+		)
+	);
 }
 
 function isReadOnlyGhHelpCommand(words: string[]): boolean {
@@ -1388,6 +1458,7 @@ function isReadOnlyCliCommand(command: string): boolean {
 	const words = evaluatedShellWords(command);
 	return (
 		isReadOnlyManCommand(words) ||
+		isReadOnlyAppleDocsCommand(command) ||
 		isReadOnlyResearchCliHelpCommand(words) ||
 		isReadOnlyGhStackCommand(words) ||
 		isReadOnlyGhHelpCommand(words) ||
@@ -1727,7 +1798,8 @@ function isBlockedCommand(command: string, cwd: string): boolean {
 	if (["codesign", "security", "openssl"].includes(name)) {
 		return !isReadOnlyDeveloperCommand(words);
 	}
-	if (name === "apple-docs" || (name === "gh" && words[1] === "kit")) {
+	if (name === "apple-docs") return !isReadOnlyAppleDocsCommand(command);
+	if (name === "gh" && words[1] === "kit") {
 		return !(
 			isReadOnlyResearchCliHelpCommand(words) ||
 			RESEARCH_CLI_ALLOW_RULES.some((rule) => commandMatchesRule(command, rule))
