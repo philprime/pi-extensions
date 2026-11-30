@@ -2724,6 +2724,166 @@ describe("clang-format default permissions", () => {
 	});
 });
 
+describe("plutil and xmllint default permissions", () => {
+	beforeEach(() => {
+		vi.stubEnv("HOME", createEmptyProject());
+	});
+	afterEach(() => {
+		vi.unstubAllEnvs();
+	});
+
+	for (const command of [
+		"plutil -help",
+		"plutil Info.plist",
+		"plutil -lint -s Info.plist 'Other Info.plist'",
+		"plutil -p -- Info.plist -convert",
+		"plutil -lint -",
+		"plutil -type CFBundleIdentifier Info.plist",
+		"plutil -extract CFBundleIdentifier raw -expect string -n Info.plist",
+		"plutil -extract CFBundleIdentifier raw Info.plist",
+		"plutil -extract Settings json -o - -r Info.plist",
+		"plutil -extract Settings xml1 -o - Info.plist",
+		"plutil -convert json -o - -r Info.plist",
+		"plutil -convert xml1 -o - Info.plist",
+		"plutil -convert binary1 -o - Info.plist",
+		"plutil -convert swift -o - Info.plist",
+		"plutil -convert objc -o - Info.plist",
+		"plutil -convert json -o - -o '-' Info.plist",
+		"plutil -'convert' json -o '-' Info.plist",
+		"xmllint --help",
+		"xmllint --version",
+		"xmllint document.xml",
+		"xmllint --noout --nonet document.xml 'Other Document.xml'",
+		"xmllint --format --encode UTF-8 document.xml",
+		"xmllint --xpath 'string(/root/name)' document.xml",
+		"xmllint -xpath 'count(//item)' document.xml",
+		"xmllint --pretty 1 --noblanks --nocdata document.xml",
+		"xmllint --recover --html --xmlout document.html",
+		"xmllint --nocatalogs --nsclean --dropdtd document.xml",
+		"xmllint --format --output - document.xml",
+		"xmllint -format -o - --output - document.xml",
+		"cat document.xml | xmllint --noout -",
+		"plutil -convert xml1 -o - Info.plist | xmllint --format -",
+	]) {
+		test(`automatically allows read-only plist/XML operations: ${command}`, async () => {
+			const { result, selectCalls } = await invoke(command, createProject([]));
+			assert.equal(result, undefined);
+			assert.deepEqual(selectCalls, []);
+		});
+	}
+
+	for (const command of [
+		"plutil -convert json Info.plist",
+		"plutil -convert json -o output.json Info.plist",
+		"plutil -convert json -o output.json -o - Info.plist",
+		"plutil -convert json -o - -o output.json Info.plist",
+		"plutil -convert json -o=- Info.plist",
+		"plutil -convert json -o - -e json Info.plist",
+		"plutil -convert objc -o - -header Info.plist",
+		"plutil -extract Settings json Info.plist",
+		"plutil -extract Settings xml1 Info.plist",
+		"plutil -extract Settings binary1 Info.plist",
+		"plutil -extract Name raw -o output.txt Info.plist",
+		"plutil -insert Name -string value Info.plist",
+		"plutil -replace Name -string value -o - Info.plist",
+		"plutil -remove Name -o - Info.plist",
+		"plutil -create xml1 Info.plist",
+		"plutil -lint -convert json Info.plist",
+		"plutil -p Info.plist -remove Name",
+		"plutil -convert json -o - -convert xml1 Info.plist",
+		"plutil -extract Name raw -remove Name Info.plist",
+		"plutil -extract Name",
+		"plutil -convert json -o",
+		"plutil -type",
+		"plutil --unknown Info.plist",
+		"plutil -p @options.rsp",
+		"plutil -p $PLUTIL_OPTIONS",
+		"plutil -p *",
+		"plutil -p Info.{plist,json}",
+		"xmllint --output output.xml document.xml",
+		"xmllint -o output.xml document.xml",
+		"xmllint --output output.xml -o - document.xml",
+		"xmllint -o - --output output.xml document.xml",
+		"xmllint --output=- document.xml",
+		"xmllint --o - document.xml",
+		"xmllint --format -'noent' document.xml",
+		"xmllint --xpath '@options.rsp' document.xml",
+		"xmllint --noout --noout --shell document.xml",
+		"xmllint --shell document.xml",
+		"xmllint -shell document.xml",
+		"xmllint --noent document.xml",
+		"xmllint --nonet --noent document.xml",
+		"xmllint --loaddtd document.xml",
+		"xmllint --dtdattr document.xml",
+		"xmllint --valid document.xml",
+		"xmllint --postvalid document.xml",
+		"xmllint --dtdvalid https://example.com/schema.dtd document.xml",
+		"xmllint --schema schema.xsd document.xml",
+		"xmllint --relaxng schema.rng document.xml",
+		"xmllint --schematron schema.sch document.xml",
+		"xmllint --xinclude document.xml",
+		"xmllint --noxincludenode document.xml",
+		"xmllint --c14n document.xml",
+		"xmllint --c14n11 document.xml",
+		"xmllint --exc-c14n document.xml",
+		"xmllint --path /private document.xml",
+		"xmllint --catalogs document.xml",
+		"xmllint --huge document.xml",
+		"xmllint --unknown document.xml",
+		"xmllint --xpath",
+		"xmllint --format=true document.xml",
+		"xmllint --format @options.rsp",
+		"xmllint --format $XML_OPTIONS document.xml",
+		"xmllint --format *.xml",
+		"xmllint --format https://example.com/document.xml",
+		'xmllint --format "$(custom-tool)"',
+		"xmllint --format document.xml > /etc/output.xml",
+	]) {
+		for (const broadRule of [false, true]) {
+			test(`requires approval${broadRule ? " despite broad rules" : ""}: ${command}`, async () => {
+				const { result, selectCalls } = await invoke(
+					command,
+					createProject(broadRule ? ["plutil:*", "xmllint:*"] : []),
+				);
+				assert.deepEqual(result, { block: true, reason: "Blocked by user" });
+				assert.equal(selectCalls.length, 1);
+			});
+		}
+	}
+
+	for (const [safe, unsafe] of [
+		["plutil -convert json -o - Info.plist", "plutil -convert json Info.plist"],
+		["xmllint --noout document.xml", "xmllint --shell document.xml"],
+	]) {
+		test(`only prompts for the unsafe compound stage: ${unsafe}`, async () => {
+			const { result, selectCalls } = await invoke(
+				`${safe} && ${unsafe}`,
+				createProject([]),
+			);
+			assert.deepEqual(result, { block: true, reason: "Blocked by user" });
+			assert.equal(selectCalls.length, 1);
+			assert.ok(selectCalls[0].message.includes(unsafe));
+		});
+	}
+
+	for (const command of [
+		"plutil -p Info.plist",
+		"xmllint --noout document.xml",
+	]) {
+		test(`explicit denies override safe defaults: ${command}`, async () => {
+			const cwd = createProject([]);
+			const rule = `Bash(${command.split(" ")[0]}:*)`;
+			writePiPermissions(cwd, { deny: [rule] });
+			const { result, selectCalls } = await invoke(command, cwd);
+			assert.deepEqual(result, {
+				block: true,
+				reason: `Bash command matches deny rule "${rule}"`,
+			});
+			assert.deepEqual(selectCalls, []);
+		});
+	}
+});
+
 describe("macOS default inspection permissions", () => {
 	beforeEach(() => {
 		vi.stubEnv("HOME", createEmptyProject());
