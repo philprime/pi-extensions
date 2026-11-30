@@ -46,6 +46,8 @@ export const DEFAULT_ALLOW_RULES: string[] = [
 	"actionlint:*",
 	"clang-format:*",
 	"shellcheck:*",
+	"plutil:*",
+	"xmllint:*",
 	// File and directory inspection
 	"cat:*",
 	"head:*",
@@ -893,6 +895,105 @@ function literalLintWords(command: string): string[] | undefined {
 	)
 		return undefined;
 	return evaluatedShellWords(command);
+}
+
+function isReadOnlyPlutilCommand(command: string): boolean {
+	const words = literalLintWords(command);
+	if (!words || words.some((word) => word.startsWith("@"))) return false;
+	const args = words.slice(1);
+	const formats = ["xml1", "binary1", "json"];
+	let requiresStdout = false;
+	if (["-help", "-p", "-lint"].includes(args[0])) {
+		args.shift();
+	} else if (args[0] === "-type" || args[0] === "-extract") {
+		const operation = args.shift();
+		const keypath = args.shift();
+		if (!keypath || keypath.startsWith("-")) return false;
+		if (operation === "-extract") {
+			const format = args.shift();
+			if (!format || ![...formats, "raw"].includes(format)) return false;
+			// Only raw extraction defaults to stdout. Other formats rewrite input.
+			requiresStdout = format !== "raw";
+		}
+	} else if (args[0] === "-convert") {
+		args.shift();
+		if (![...formats, "swift", "objc"].includes(args.shift() ?? ""))
+			return false;
+		requiresStdout = true;
+	}
+
+	const endOfOptions = args.indexOf("--");
+	const options = endOfOptions < 0 ? args : args.slice(0, endOfOptions);
+	return (
+		(!requiresStdout || options.includes("-o")) &&
+		!options.some((word) => word.startsWith("-") && word.includes("=")) &&
+		hasOnlyInspectionOptions(options, ["-", "-s", "-r", "-n"], {
+			"-o": ["-"],
+			"-expect": [
+				"bool",
+				"integer",
+				"float",
+				"string",
+				"date",
+				"data",
+				"dictionary",
+				"array",
+			],
+		})
+	);
+}
+
+function isReadOnlyXmllintCommand(command: string): boolean {
+	const words = literalLintWords(command);
+	if (
+		!words ||
+		words.some(
+			(word) =>
+				word.startsWith("@") ||
+				word.includes("://") ||
+				(word.startsWith("-") && word.includes("=")),
+		)
+	)
+		return false;
+	// libxml accepts both single- and double-dash spellings, without clusters.
+	return hasOnlyInspectionOptions(
+		words
+			.slice(1)
+			.map((word) =>
+				word === "-o" ? "--output" : word.replace(/^-(?!-)(?=.)/, "--"),
+			),
+		[
+			"-",
+			"--help",
+			"--version",
+			"--noout",
+			"--nonet",
+			"--nocatalogs",
+			"--format",
+			"--recover",
+			"--html",
+			"--xmlout",
+			"--htmlout",
+			"--nowrap",
+			"--nodefdtd",
+			"--noblanks",
+			"--nocdata",
+			"--nsclean",
+			"--dropdtd",
+			"--noenc",
+			"--nowarning",
+			"--quiet",
+			"--timing",
+			"--debug",
+		],
+		{
+			"--xpath": null,
+			"--encode": null,
+			"--pretty": ["0", "1", "2"],
+			"--maxmem": /^\d+$/,
+			"--output": ["-"],
+		},
+	);
 }
 
 function isReadOnlyActionlintCommand(command: string): boolean {
@@ -1795,6 +1896,8 @@ function isBlockedCommand(command: string, cwd: string): boolean {
 	if (name === "actionlint") return !isReadOnlyActionlintCommand(command);
 	if (name === "clang-format") return !isReadOnlyClangFormatCommand(command);
 	if (name === "shellcheck") return !isReadOnlyShellcheckCommand(command);
+	if (name === "plutil") return !isReadOnlyPlutilCommand(command);
+	if (name === "xmllint") return !isReadOnlyXmllintCommand(command);
 	if (["codesign", "security", "openssl"].includes(name)) {
 		return !isReadOnlyDeveloperCommand(words);
 	}
@@ -2009,13 +2112,9 @@ function isReadOnlyMacOSCommand(command: string): boolean {
 	if (words.some((word) => /[$`\\\\"'*?[\]{}~]/.test(word))) return false;
 	const [name, operation, ...arguments_] = words;
 
-	if (name === "lipo" || name === "plutil") {
-		const operations =
-			name === "lipo" ? ["-info", "-archs", "-detailed_info"] : ["-p", "-lint"];
-		if (!operations.includes(operation)) return false;
-		if (name === "plutil" && arguments_[0] === "--") {
-			return arguments_.length > 1;
-		}
+	if (name === "lipo") {
+		if (!["-info", "-archs", "-detailed_info"].includes(operation))
+			return false;
 		return (
 			arguments_.length > 0 &&
 			arguments_.every((word) => word.length > 0 && !word.startsWith("-"))
