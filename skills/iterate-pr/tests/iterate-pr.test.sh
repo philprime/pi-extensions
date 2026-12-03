@@ -29,11 +29,6 @@ if [[ "$1" == "api" && "$2" == "graphql" ]]; then
   exit 0
 fi
 
-if [[ "$1" == "pr" && "$2" == "checks" ]]; then
-  cat "$GH_CHECKS_RESPONSE"
-  exit "${GH_CHECKS_EXIT:-0}"
-fi
-
 if [[ "$1" == "pr" && "$2" == "view" ]]; then
   printf '%s\n' "${GH_PR_NUMBER:-123}"
   exit 0
@@ -49,7 +44,6 @@ export GH_CALL_LOG="$tmp_dir/gh-calls.log"
 export GH_API_RESPONSE="$tmp_dir/api-response.json"
 export GH_API_RESPONSES_DIR="$tmp_dir/api-responses"
 export GH_API_CALL_COUNT_FILE="$tmp_dir/api-call-count"
-export GH_CHECKS_RESPONSE="$tmp_dir/checks-response.json"
 mkdir -p "$GH_API_RESPONSES_DIR"
 : > "$GH_CALL_LOG"
 printf '0\n' > "$GH_API_CALL_COUNT_FILE"
@@ -143,40 +137,6 @@ assert_jq '.summary == {"high":1,"medium":1,"low":1,"bot_comments":1,"resolved":
 assert_jq '.feedback.medium[0] | .thread_id == "PRRT_medium" and .review_bot == true' "$fetch_output"
 assert_jq '.feedback.low[0].self_authored == true' "$fetch_output"
 grep -q 'api graphql' "$GH_CALL_LOG"
-
-cat > "$GH_API_RESPONSE" <<'JSON'
-{
-  "data": {
-    "repository": {
-      "pullRequest": {
-        "number": 123,
-        "url": "https://github.example/pr/123",
-        "reviewDecision": "REVIEW_REQUIRED",
-        "isDraft": false,
-        "author": {"login": "author"},
-        "reviews": {"nodes": []},
-        "reviewThreads": {"nodes": []},
-        "comments": {"nodes": []}
-      }
-    }
-  }
-}
-JSON
-cat > "$GH_CHECKS_RESPONSE" <<'JSON'
-[
-  {
-    "name": "Review required",
-    "bucket": "pending",
-    "state": "WAITING",
-    "description": "Waiting for approval",
-    "workflow": ""
-  }
-]
-JSON
-
-monitor_output="$tmp_dir/monitor-output.txt"
-"$scripts_dir/monitor-pr-feedback.sh" --pr 123 --poll-seconds 0 --timeout-seconds 1 > "$monitor_output"
-grep -q '^NO_ACTIONABLE_FEEDBACK$' "$monitor_output"
 
 medium_reply_body="$tmp_dir/medium-reply.md"
 high_reply_body="$tmp_dir/high-reply.md"
