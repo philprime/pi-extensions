@@ -785,6 +785,57 @@ function isReadOnlyGhHelpCommand(words: string[]): boolean {
 	);
 }
 
+function isGhRepoListCommand(words: string[]): boolean {
+	return (
+		words[0] === "gh" &&
+		words[1] === "repo" &&
+		["list", "ls"].includes(words[2])
+	);
+}
+
+function isReadOnlyGhRepoListCommand(command: string): boolean {
+	if (/[^\S \t]/.test(command)) return false;
+	const words = literalLintWords(command);
+	if (!words || !isGhRepoListCommand(words)) return false;
+	const flags = [
+		"--archived",
+		"--fork",
+		"--no-archived",
+		"--source",
+		"--help",
+		"-h",
+	];
+	const options = words.slice(3).map((word) => {
+		const flag = word.replace(/=(?:true|false)$/, "");
+		if (flags.includes(flag) && flag !== "-h") return flag;
+		return word.replace(/^(-[Llt])([^=].*)$/, "$1=$2");
+	});
+	const limit = /^[1-9]\d*$/;
+	let hasOwner = false;
+	return hasOnlyInspectionOptions(
+		options,
+		flags,
+		{
+			"-L": limit,
+			"--limit": limit,
+			"-l": null,
+			"--language": null,
+			"--topic": null,
+			"--visibility": ["public", "private", "internal"],
+			"--json": /^[A-Za-z][A-Za-z0-9]*(?:,[A-Za-z][A-Za-z0-9]*)*$/,
+			// gh's jq formatter can read the process environment.
+			"-t": null,
+			"--template": null,
+		},
+		(word) => {
+			if (hasOwner || !/^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/.test(word))
+				return false;
+			hasOwner = true;
+			return true;
+		},
+	);
+}
+
 function isReadOnlyApiHelpCommand(words: string[]): boolean {
 	return (
 		(words[0] === "gh" || words[0] === "sentry") &&
@@ -858,13 +909,18 @@ function hasOnlyInspectionOptions(
 	words: string[],
 	flags: string[],
 	valueOptions: Record<string, readonly string[] | RegExp | null>,
-	allowOperands = true,
+	allowOperands: boolean | ((word: string) => boolean) = true,
 ): boolean {
 	for (let index = 0; index < words.length; index++) {
 		const word = words[index];
 		if (flags.includes(word)) continue;
 		if (!word.startsWith("-")) {
-			if (!allowOperands) return false;
+			if (
+				!(typeof allowOperands === "function"
+					? allowOperands(word)
+					: allowOperands)
+			)
+				return false;
 			continue;
 		}
 		const equalsIndex = word.indexOf("=");
@@ -1547,6 +1603,204 @@ function isReadOnlyBinaryCommand(command: string): boolean {
 	);
 }
 
+function xcrunInspectionToolIndex(words: string[]): number {
+	if (words[0] !== "xcrun") return -1;
+	let index = 1;
+	while (words[index]?.startsWith("-")) {
+		const option = words[index++];
+		if (option === "--sdk" || option === "--toolchain") index++;
+	}
+	const tool = words[index];
+	return BINARY_INSPECTION_TOOLS.has(tool) ||
+		[
+			"clang-format",
+			"codesign",
+			"devicectl",
+			"plutil",
+			"xcresulttool",
+		].includes(tool)
+		? index
+		: -1;
+}
+
+function isReadOnlyXcrunInspectionCommand(command: string): boolean {
+	if (/[^\S \t]/.test(command)) return false;
+	const words = literalLintWords(command);
+	if (!words) return false;
+	const index = xcrunInspectionToolIndex(words);
+	// Allow lookup in a standard SDK, but not a custom SDK or toolchain.
+	if (
+		index !== 1 &&
+		!(
+			index === 3 &&
+			words[1] === "--sdk" &&
+			/^(?:macosx|iphoneos|iphonesimulator|appletvos|appletvsimulator|watchos|watchsimulator|xros|xrsimulator|driverkit)(?:\d+(?:\.\d+)*)?$/.test(
+				words[2],
+			)
+		)
+	)
+		return false;
+	const wrappedCommand = shellWords(command).slice(index).join(" ");
+	switch (words[index]) {
+		case "clang-format":
+			return isReadOnlyClangFormatCommand(wrappedCommand);
+		case "codesign":
+			return isReadOnlyDeveloperCommand(words.slice(index));
+		case "devicectl":
+			return isReadOnlyDevicectlCommand(words.slice(index + 1));
+		case "plutil":
+			return isReadOnlyPlutilCommand(wrappedCommand);
+		case "xcresulttool":
+			return isReadOnlyXcresulttoolCommand(words.slice(index + 1));
+		default:
+			return isReadOnlyBinaryCommand(wrappedCommand);
+	}
+}
+
+function isReadOnlyDevicectlCommand(words: string[]): boolean {
+	const [action, resource, ...options] = words;
+	if (
+		action !== "list" ||
+		!["devices", "audioDevices", "plugins", "preferredDDI"].includes(
+			resource,
+		) ||
+		options.some((word) => word.startsWith("@"))
+	)
+		return false;
+
+	const stdout = ["-", "/dev/stdout", "/dev/fd/1"];
+	const seconds = /^\d+(?:\.\d+)?$/;
+	const flags = [
+		"-v",
+		"--verbose",
+		"-q",
+		"--quiet",
+		"--omit-deprecated-fields-in-json",
+	];
+	const values: Parameters<typeof hasOnlyInspectionOptions>[2] = {
+		"-t": seconds,
+		"--timeout": seconds,
+		"-j": stdout,
+		"--json-output": stdout,
+	};
+	if (resource === "devices") {
+		// Use plain-text search, not an arbitrary NSPredicate expression.
+		flags.push("--hide-default-columns", "--hide-headers");
+		Object.assign(values, {
+			"-s": null,
+			"--search": null,
+			"--sort-by": null,
+			"--columns": null,
+		});
+	} else if (resource === "preferredDDI") {
+		values["--platform"] = null;
+	}
+	return hasOnlyInspectionOptions(options, flags, values, false);
+}
+
+function isReadOnlyXcresulttoolCommand(words: string[]): boolean {
+	if (words.some((word) => word.startsWith("@"))) return false;
+	const [action, resource, detail] = words;
+	const help = ["-h", "--help", "--version"];
+	if (words.length === 1 && help.includes(action)) return true;
+	if (action === "help")
+		return words.slice(1).every((word) => /^[A-Za-z][A-Za-z-]*$/.test(word));
+
+	const schemaVersion = /^\d+\.\d+\.\d+$/;
+	const schemaOptions = { "--schema-version": schemaVersion };
+	const schemaFlags = [...help, "--schema", "--compact"];
+	if (action === "get") {
+		if (resource === "test-results") {
+			const details = ["test-details", "activities", "metrics"].includes(
+				detail,
+			);
+			if (!details && !["summary", "tests", "insights"].includes(detail))
+				return false;
+			return hasOnlyInspectionOptions(
+				words.slice(3),
+				schemaFlags,
+				{
+					...schemaOptions,
+					"--path": null,
+					...(details ? { "--test-id": null } : {}),
+				},
+				false,
+			);
+		}
+		if (["build-results", "content-availability", "log"].includes(resource)) {
+			return hasOnlyInspectionOptions(
+				words.slice(2),
+				schemaFlags,
+				{
+					...schemaOptions,
+					"--path": null,
+					...(resource === "log"
+						? { "--type": ["build", "action", "console"] }
+						: {}),
+				},
+				false,
+			);
+		}
+	}
+
+	const legacyFlags = ["-h", "--help", "--legacy"];
+	if (
+		action === "graph" ||
+		(action === "get" && (resource === "object" || resource?.startsWith("-")))
+	) {
+		return hasOnlyInspectionOptions(
+			words.slice(resource === "object" ? 2 : 1),
+			legacyFlags,
+			{
+				"--path": null,
+				"--id": null,
+				"--version": null,
+				...(action === "get" ? { "--format": ["json", "raw"] } : {}),
+			},
+			false,
+		);
+	}
+	if (action === "metadata" && resource === "get")
+		return hasOnlyInspectionOptions(
+			words.slice(2),
+			help,
+			{ "--path": null },
+			false,
+		);
+	if (action === "formatDescription") {
+		if (resource === "diff") {
+			return hasOnlyInspectionOptions(words.slice(2), [...help, "--legacy"], {
+				"--format": ["text", "markdown"],
+			});
+		}
+		return hasOnlyInspectionOptions(
+			words.slice(resource === "get" ? 2 : 1),
+			[...legacyFlags, "--hash", "--include-event-stream-types"],
+			{
+				"--format": ["json", "text", "markdown", "typeHierarchy"],
+				"--version": null,
+			},
+			false,
+		);
+	}
+	if (action === "compare") {
+		return hasOnlyInspectionOptions(
+			words.slice(1),
+			[
+				...help,
+				"--schema",
+				"--summary",
+				"--test-failures",
+				"--tests",
+				"--build-warnings",
+				"--analyzer-issues",
+			],
+			{ ...schemaOptions, "--baseline-path": null },
+		);
+	}
+	return false;
+}
+
 function isReadOnlyDeveloperCommand(words: string[]): boolean {
 	if (words.some((word) => /[$`\\\\"'*?[\]{}~]/.test(word))) return false;
 	if (words[0] === "codesign") return isReadOnlyCodesignCommand(words);
@@ -1563,15 +1817,18 @@ function isReadOnlyCliCommand(command: string): boolean {
 		isReadOnlyResearchCliHelpCommand(words) ||
 		isReadOnlyGhStackCommand(words) ||
 		isReadOnlyGhHelpCommand(words) ||
+		isReadOnlyGhRepoListCommand(command) ||
 		isReadOnlyApiHelpCommand(words) ||
 		isReadOnlySentryHelpCommand(words) ||
 		isReadOnlyApiCommand(words) ||
 		isReadOnlyDeveloperCommand(words) ||
-		isReadOnlyBinaryCommand(command)
+		isReadOnlyBinaryCommand(command) ||
+		isReadOnlyXcrunInspectionCommand(command)
 	);
 }
 
-function isBlockedGhCommand(words: string[]): boolean {
+function isBlockedGhCommand(words: string[], command: string): boolean {
+	if (isGhRepoListCommand(words)) return !isReadOnlyGhRepoListCommand(command);
 	if (
 		isReadOnlyGhHelpCommand(words) ||
 		isReadOnlyApiHelpCommand(words) ||
@@ -1831,6 +2088,75 @@ function isReadOnlyGitShortHelpCommand(words: string[]): boolean {
 	);
 }
 
+const GIT_METADATA_INSPECTION_COMMANDS = new Set([
+	"check-ref-format",
+	"check-attr",
+	"count-objects",
+	"name-rev",
+]);
+
+function isReadOnlyGitMetadataCommand(command: string): boolean {
+	if (/[^\S \t]/.test(command)) return false;
+	const words = literalLintWords(command);
+	if (words?.[0] !== "git" || words.some((word) => word.startsWith("@")))
+		return false;
+	const subcommandIndex = words[1] === "-C" ? 3 : 1;
+	const subcommand = words[subcommandIndex];
+	if (!GIT_METADATA_INSPECTION_COMMANDS.has(subcommand)) return false;
+	const args = words.slice(subcommandIndex + 1);
+	const separator = args.indexOf("--");
+	const options = separator === -1 ? args : args.slice(0, separator);
+
+	switch (subcommand) {
+		case "check-ref-format":
+			return hasOnlyInspectionOptions(
+				args,
+				[
+					"--branch",
+					"--normalize",
+					"--allow-onelevel",
+					"--no-allow-onelevel",
+					"--refspec-pattern",
+				],
+				{},
+			);
+		case "check-attr":
+			return hasOnlyInspectionOptions(
+				options,
+				["-a", "--all", "--cached", "--stdin", "-z"],
+				{
+					"--source": null,
+				},
+			);
+		case "count-objects":
+			return args.every(
+				(word) =>
+					/^-[vH]+$/.test(word) ||
+					["--verbose", "--human-readable"].includes(word),
+			);
+		case "name-rev":
+			return hasOnlyInspectionOptions(
+				options,
+				[
+					"--all",
+					"--tags",
+					"--name-only",
+					"--annotate-stdin",
+					"--no-undefined",
+					"--always",
+					"--no-refs",
+					"--no-exclude",
+				],
+				{
+					"--refs": null,
+					"--exclude": null,
+				},
+			);
+		default:
+			return false;
+	}
+}
+
 function isReadOnlyGitInspectionCommand(command: string): boolean {
 	const words = literalLintWords(command);
 	if (words?.[0] !== "git") return false;
@@ -1889,10 +2215,13 @@ function isBlockedCommand(command: string, cwd: string): boolean {
 	const name = words[0];
 	if (name === "mkdir" || name === "mv")
 		return !isWorkingDirectoryCommand(command, cwd);
+	if (name === "mktemp") return !isTemporaryCreationCommand(command);
 	if (name === undefined) return false;
 	if (BLOCKED_FIRST_WORDS.has(name)) return true;
 	if (BINARY_INSPECTION_TOOLS.has(name))
 		return !isReadOnlyBinaryCommand(command);
+	if (name === "xcrun" && xcrunInspectionToolIndex(words) !== -1)
+		return !isReadOnlyXcrunInspectionCommand(command);
 	if (name === "actionlint") return !isReadOnlyActionlintCommand(command);
 	if (name === "clang-format") return !isReadOnlyClangFormatCommand(command);
 	if (name === "shellcheck") return !isReadOnlyShellcheckCommand(command);
@@ -1972,6 +2301,11 @@ function isBlockedCommand(command: string, cwd: string): boolean {
 		const subcommand = gitSubcommand(words);
 		return (
 			(subcommand !== undefined && BLOCKED_GIT_SUBCOMMANDS.has(subcommand)) ||
+			(GIT_METADATA_INSPECTION_COMMANDS.has(subcommand ?? "") &&
+				!isReadOnlyGitMetadataCommand(command)) ||
+			(words[1] === "-C" &&
+				GIT_DIRECTORY_INSPECTION_COMMANDS.has(subcommand ?? "") &&
+				!isReadOnlyGitDirectoryCommand(command)) ||
 			subcommand === "fetch" ||
 			(subcommand === "reflog" &&
 				args.some((word) =>
@@ -1999,7 +2333,7 @@ function isBlockedCommand(command: string, cwd: string): boolean {
 			(subcommand === "grep" && args.includes("-O"))
 		);
 	}
-	if (name === "gh") return isBlockedGhCommand(words);
+	if (name === "gh") return isBlockedGhCommand(words, command);
 	if (name === "sentry") return isBlockedSentryCommand(words, command);
 	return false;
 }
@@ -2041,15 +2375,143 @@ function isReadOnlySimctlCommand(command: string): boolean {
 	}
 }
 
+const GIT_DIRECTORY_INSPECTION_COMMANDS = new Set([
+	"show",
+	"rev-parse",
+	"ls-files",
+	"describe",
+]);
+
 // Match the directory as one word so it cannot consume another subcommand.
 function isReadOnlyGitDirectoryCommand(command: string): boolean {
 	const words = shellWords(command);
-	return (
-		words[0] === "git" &&
-		words[1] === "-C" &&
-		["diff", "log", "status"].includes(words[3]) &&
-		!words.slice(0, 4).some((word) => word.includes("\\"))
-	);
+	if (words[0] !== "git" || words[1] !== "-C") return false;
+	if (["diff", "log", "status"].includes(words[3]))
+		return !words.slice(0, 4).some((word) => word.includes("\\"));
+	if (
+		!GIT_DIRECTORY_INSPECTION_COMMANDS.has(words[3]) ||
+		/[^\S \t]/.test(command)
+	)
+		return false;
+
+	const literal = literalLintWords(command);
+	if (!literal || literal.some((word) => word.startsWith("@"))) return false;
+	const args = literal.slice(4);
+	const separator = args.indexOf("--");
+	const options = separator === -1 ? args : args.slice(0, separator);
+	switch (words[3]) {
+		case "show": {
+			const formats = [
+				"--oneline",
+				"--format=medium",
+				"--format=short",
+				"--format=full",
+				"--format=fuller",
+				"--format=raw",
+			];
+			// Git config can enable text converters, signature verification, or a
+			// custom pretty format that verifies signatures even without that flag.
+			return (
+				options.includes("--no-textconv") &&
+				options.includes("--no-show-signature") &&
+				options.some((word) => formats.includes(word)) &&
+				hasOnlyInspectionOptions(
+					options,
+					[
+						...formats,
+						"--no-textconv",
+						"--no-show-signature",
+						"--no-ext-diff",
+						"-s",
+						"--no-patch",
+						"-p",
+						"--patch",
+						"--stat",
+						"--name-only",
+						"--name-status",
+					],
+					{},
+				)
+			);
+		}
+		case "rev-parse":
+			return hasOnlyInspectionOptions(
+				options,
+				[
+					"-q",
+					"--quiet",
+					"--verify",
+					"--short",
+					"--abbrev-ref",
+					"--symbolic",
+					"--symbolic-full-name",
+					"--show-toplevel",
+					"--show-prefix",
+					"--show-superproject-working-tree",
+					"--git-dir",
+					"--absolute-git-dir",
+					"--is-inside-work-tree",
+					"--is-inside-git-dir",
+					"--is-bare-repository",
+					"--end-of-options",
+				],
+				{
+					"--short": /^\d+$/,
+					"--abbrev-ref": ["strict", "loose"],
+					"--path-format": ["absolute", "relative"],
+					"--git-path": null,
+				},
+			);
+		case "ls-files":
+			return hasOnlyInspectionOptions(
+				options,
+				[
+					"-c",
+					"--cached",
+					"-d",
+					"--deleted",
+					"-m",
+					"--modified",
+					"-o",
+					"--others",
+					"-i",
+					"--ignored",
+					"-s",
+					"--stage",
+					"-u",
+					"--unmerged",
+					"-z",
+					"--exclude-standard",
+					"--full-name",
+					"--error-unmatch",
+				],
+				{
+					"--exclude": null,
+					"--format": null,
+				},
+			);
+		case "describe":
+			return hasOnlyInspectionOptions(
+				options,
+				[
+					"--all",
+					"--tags",
+					"--contains",
+					"--always",
+					"--long",
+					"--first-parent",
+					"--exact-match",
+				],
+				{
+					"--abbrev": /^\d+$/,
+					"--candidates": /^\d+$/,
+					"--match": null,
+					"--exclude": null,
+				},
+			);
+		default:
+			return false;
+	}
 }
 
 // Accept literal arguments only, without interpreting expansions or concatenated
@@ -2163,6 +2625,22 @@ function isReadOnlyMacOSCommand(command: string): boolean {
 	return true;
 }
 
+function isTemporaryCreationCommand(command: string): boolean {
+	if (/[^\S \t]/.test(command)) return false;
+	const words = literalInspectionWords(command);
+	if (words?.[0] !== "mktemp") return false;
+	let index = 1;
+	if (words[index] === "-d" || words[index] === "--directory") index++;
+	if (words[index] === "--") index++;
+	const template = words[index];
+	// Restrict creation to /tmp itself so no subdirectory can redirect it.
+	return (
+		words.length === index + 1 &&
+		/^\/tmp\/[A-Za-z0-9._-]+$/.test(template) &&
+		template.endsWith("XXXXXX")
+	);
+}
+
 function isWorkingDirectoryCommand(command: string, cwd: string): boolean {
 	const words = literalInspectionWords(command);
 	if (!words || !["mkdir", "mv"].includes(words[0])) return false;
@@ -2219,11 +2697,13 @@ function isAllowedSimpleCommand(
 		parsed !== undefined &&
 		!isBlockedCommand(parsed.command, cwd) &&
 		(isWorkingDirectoryCommand(parsed.command, cwd) ||
+			isTemporaryCreationCommand(parsed.command) ||
 			isReadOnlyProcessOrManualCommand(parsed.command) ||
 			isReadOnlyMacOSCommand(parsed.command) ||
 			isReadOnlyCliCommand(parsed.command) ||
 			isReadOnlySimctlCommand(parsed.command) ||
 			isReadOnlyGitDirectoryCommand(parsed.command) ||
+			isReadOnlyGitMetadataCommand(parsed.command) ||
 			isReadOnlyGitInspectionCommand(parsed.command) ||
 			[...rules, ...sessionRules].some((rule) =>
 				commandMatchesRule(parsed.command, rule),
