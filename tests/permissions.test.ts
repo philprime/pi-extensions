@@ -1663,6 +1663,81 @@ test("explicit deny rules override local mkdir and mv defaults", async () => {
 	}
 });
 
+describe("mktemp default permissions", () => {
+	for (const command of [
+		"mktemp -d /tmp/sentry-pr9841.XXXXXX",
+		"mktemp /tmp/file.XXXXXX",
+		`'mktemp' --directory -- "/tmp/work.XXXXXX"`,
+	]) {
+		test(`allows a literal /tmp template: ${command}`, async () => {
+			const { result, selectCalls } = await invoke(
+				command,
+				createEmptyProject(),
+			);
+			assert.equal(result, undefined);
+			assert.deepEqual(selectCalls, []);
+		});
+	}
+
+	for (const command of [
+		"mktemp",
+		"mktemp -d",
+		"mktemp -d relative.XXXXXX",
+		"mktemp -d /var/tmp/work.XXXXXX",
+		"mktemp -d /tmp/../work.XXXXXX",
+		"mktemp -d /tmp/nested/work.XXXXXX",
+		"mktemp -d /tmp/work",
+		"mktemp -d /tmp/*.XXXXXX",
+		"mktemp -d /tmp/$PREFIX.XXXXXX",
+		"mktemp -d /tmp/{one,two}.XXXXXX",
+		"mktemp -u /tmp/work.XXXXXX",
+		"mktemp -t work /tmp/work.XXXXXX",
+		"mktemp --tmpdir=/tmp /tmp/work.XXXXXX",
+		"mktemp --directory=true /tmp/work.XXXXXX",
+		"mktemp -d -d /tmp/work.XXXXXX",
+		"mktemp --unknown /tmp/work.XXXXXX",
+		"mktemp @args /tmp/work.XXXXXX",
+		"mktemp /tmp/work.XXXXXX /tmp/other.XXXXXX",
+		`'mktemp' -d /tmp/nested/work.XXXXXX`,
+	]) {
+		test(`requires approval despite broad rules: ${command}`, async () => {
+			const { result, selectCalls } = await invoke(
+				command,
+				createProject(["*"]),
+			);
+			assert.deepEqual(result, { block: true, reason: "Blocked by user" });
+			assert.equal(selectCalls.length, 1);
+		});
+	}
+
+	test("prompts only for the unsafe stage in a compound command", async () => {
+		const { result, selectCalls } = await invoke(
+			"mktemp -d /tmp/work.XXXXXX && mktemp -d /tmp/nested/work.XXXXXX",
+			createEmptyProject(),
+		);
+		assert.deepEqual(result, { block: true, reason: "Blocked by user" });
+		assert.equal(selectCalls.length, 1);
+		assert.match(
+			selectCalls[0].message,
+			/mktemp -d \/tmp\/nested\/work\.XXXXXX/,
+		);
+	});
+
+	test("explicit denies override safe mktemp defaults", async () => {
+		const cwd = createEmptyProject();
+		writePiPermissions(cwd, { deny: ["Bash(mktemp *)"] });
+		const { result, selectCalls } = await invoke(
+			`'mktemp' -d '/tmp/work.XXXXXX'`,
+			cwd,
+		);
+		assert.deepEqual(result, {
+			block: true,
+			reason: 'Bash command matches deny rule "Bash(mktemp *)"',
+		});
+		assert.deepEqual(selectCalls, []);
+	});
+});
+
 test("allows an allowlisted command to redirect output to a new project file", async () => {
 	const projectDirectory = createProject([
 		"/Applications/Blender.app/Contents/MacOS/Blender *",
@@ -2444,6 +2519,236 @@ describe("binary development tool permissions", () => {
 			assert.deepEqual(selectCalls, []);
 		});
 	}
+});
+
+describe("xcrun inspection wrappers", () => {
+	for (const command of [
+		"xcrun nm -gU app",
+		"xcrun dwarfdump --uuid 'My App.dSYM'",
+		"xcrun otool -L app",
+		"xcrun ar t lib.a",
+		"xcrun lipo -archs app",
+		"xcrun size -mlx app",
+		"xcrun clang-format --dry-run --Werror main.c",
+		"xcrun codesign -dv app",
+		"xcrun plutil -lint Info.plist",
+		"xcrun --sdk macosx27.2 nm -gU app",
+		'"xcrun" --sdk "iphoneos" "nm" -gU app',
+	]) {
+		test(`auto-allows ${command}`, async () => {
+			const { result, selectCalls } = await invoke(
+				command,
+				createEmptyProject(),
+			);
+			assert.equal(result, undefined);
+			assert.deepEqual(selectCalls, []);
+		});
+	}
+
+	for (const command of [
+		"xcrun nm --unknown app",
+		"xcrun nm '@args'",
+		"xcrun dwarfdump --verify-json=out.json app",
+		"xcrun dwarfdump --name --uuid app",
+		"xcrun otool *.o",
+		"xcrun ar -x lib.a",
+		"xcrun lipo -thin arm64 -output out app",
+		"xcrun size @args",
+		"xcrun clang-format -i main.c",
+		"xcrun codesign -s identity app",
+		"xcrun plutil -convert xml1 Info.plist",
+		"xcrun --sdk /tmp/custom.sdk nm -gU app",
+		"xcrun --sdk=macosx nm -gU app",
+		"xcrun --sdk macosx --sdk macosx nm -gU app",
+		"xcrun --toolchain Custom nm -gU app",
+		"xcrun --kill-cache nm -gU app",
+		"xcrun --run nm -gU app",
+	]) {
+		test(`requires approval despite broad rules: ${command}`, async () => {
+			const { result, selectCalls } = await invoke(
+				command,
+				createProject(["xcrun *"]),
+			);
+			assert.deepEqual(result, { block: true, reason: "Blocked by user" });
+			assert.equal(selectCalls.length, 1);
+		});
+	}
+
+	test("only prompts for the unsafe stage without a custom rule", async () => {
+		const { result, selectCalls } = await invoke(
+			"xcrun nm app && xcrun swift build",
+			createEmptyProject(),
+		);
+		assert.deepEqual(result, { block: true, reason: "Blocked by user" });
+		assert.equal(selectCalls.length, 1);
+		assert.match(selectCalls[0].message, /xcrun swift build/);
+	});
+
+	test("explicit denies override wrapped inspection defaults", async () => {
+		const cwd = createEmptyProject();
+		writePiPermissions(cwd, { deny: ["Bash(xcrun nm *)"] });
+		const { result, selectCalls } = await invoke('xcrun "nm" app', cwd);
+		assert.deepEqual(result, {
+			block: true,
+			reason: 'Bash command matches deny rule "Bash(xcrun nm *)"',
+		});
+		assert.deepEqual(selectCalls, []);
+	});
+});
+
+describe("xcrun devicectl list permissions", () => {
+	for (const command of [
+		"xcrun devicectl list devices",
+		"xcrun devicectl list devices --json-output -",
+		"xcrun devicectl list devices -j /dev/stdout --timeout=5",
+		"xcrun devicectl list audioDevices --json-output='/dev/fd/1'",
+		"xcrun devicectl list devices --search 'Test Device' --sort-by Name --columns 'CoreDevice ID' --hide-headers",
+		"xcrun devicectl list plugins --quiet --omit-deprecated-fields-in-json",
+		"xcrun devicectl list preferredDDI --platform iOS",
+		"xcrun --sdk iphoneos 'devicectl' 'list' devices --json-output=-",
+	]) {
+		test(`auto-allows ${command}`, async () => {
+			const { result, selectCalls } = await invoke(
+				command,
+				createEmptyProject(),
+			);
+			assert.equal(result, undefined);
+			assert.deepEqual(selectCalls, []);
+		});
+	}
+
+	for (const command of [
+		"xcrun devicectl device process launch --device device-id com.example.app",
+		"xcrun devicectl list",
+		"xcrun devicectl list unknown",
+		"xcrun devicectl list devices --json-output results.json",
+		"xcrun devicectl list devices --json-output=- --json-output=/tmp/results.json",
+		"xcrun devicectl list devices -j result.json",
+		"xcrun devicectl list devices --json-output /dev/stderr",
+		"xcrun devicectl list devices --json-output",
+		"xcrun devicectl list devices --log-output=devicectl.log",
+		"xcrun devicectl list devices -l devicectl.log",
+		"xcrun devicectl list devices --filter 'Name CONTAINS iphone'",
+		"xcrun devicectl list devices --unknown",
+		"xcrun devicectl list devices --search $DEVICE",
+		"xcrun devicectl list devices --search @args",
+		"xcrun --toolchain Custom devicectl list devices",
+	]) {
+		test(`requires approval despite broad rules: ${command}`, async () => {
+			const { result, selectCalls } = await invoke(
+				command,
+				createProject(["xcrun *"]),
+			);
+			assert.deepEqual(result, { block: true, reason: "Blocked by user" });
+			assert.equal(selectCalls.length, 1);
+		});
+	}
+
+	test("prompts only for the stage that writes to a file", async () => {
+		const { result, selectCalls } = await invoke(
+			"xcrun devicectl list devices -j - && xcrun devicectl list devices -j results.json",
+			createEmptyProject(),
+		);
+		assert.deepEqual(result, { block: true, reason: "Blocked by user" });
+		assert.equal(selectCalls.length, 1);
+		assert.match(selectCalls[0].message, /-j results\.json/);
+	});
+
+	test("explicit denies override device listing defaults", async () => {
+		const cwd = createEmptyProject();
+		writePiPermissions(cwd, { deny: ["Bash(xcrun devicectl list *)"] });
+		const { result, selectCalls } = await invoke(
+			'xcrun "devicectl" list devices',
+			cwd,
+		);
+		assert.deepEqual(result, {
+			block: true,
+			reason: 'Bash command matches deny rule "Bash(xcrun devicectl list *)"',
+		});
+		assert.deepEqual(selectCalls, []);
+	});
+});
+
+describe("xcrun xcresulttool inspection permissions", () => {
+	for (const command of [
+		"xcrun xcresulttool --version",
+		"xcrun xcresulttool help export attachments",
+		"xcrun xcresulttool get --legacy --path 'My Tests.xcresult' --format json",
+		"xcrun xcresulttool get object --legacy --path=run.xcresult --id '0~abc'",
+		"xcrun xcresulttool get test-results summary --path run.xcresult --compact",
+		"xcrun xcresulttool get test-results tests --path run.xcresult",
+		"xcrun xcresulttool get test-results activities --path run.xcresult --test-id 'ExampleTests/testExample()'",
+		"xcrun xcresulttool get test-results insights --path run.xcresult --schema --schema-version=0.5.0",
+		"xcrun xcresulttool get test-results metrics --path run.xcresult",
+		"xcrun xcresulttool get build-results --path run.xcresult",
+		"xcrun xcresulttool get content-availability --path run.xcresult",
+		"xcrun xcresulttool get log --type console --path run.xcresult",
+		"xcrun xcresulttool metadata get --path run.xcresult",
+		"xcrun xcresulttool graph --legacy --path run.xcresult --version 3.53",
+		"xcrun xcresulttool formatDescription --legacy --hash",
+		"xcrun xcresulttool formatDescription get --legacy --format markdown",
+		"xcrun xcresulttool formatDescription diff --legacy --format text first.json second.json",
+		"xcrun --sdk macosx 'xcresulttool' compare run.xcresult --baseline-path baseline.xcresult --summary",
+	]) {
+		test(`auto-allows ${command}`, async () => {
+			const { result, selectCalls } = await invoke(
+				command,
+				createEmptyProject(),
+			);
+			assert.equal(result, undefined);
+			assert.deepEqual(selectCalls, []);
+		});
+	}
+
+	for (const command of [
+		"xcrun xcresulttool export attachments --path run.xcresult --output-path /tmp/attachments",
+		"xcrun xcresulttool merge --output-path=merged.xcresult first.xcresult second.xcresult",
+		"xcrun xcresulttool metadata addExternalLocation --path run.xcresult --identifier ref --link example",
+		"xcrun xcresulttool get attachments --path run.xcresult",
+		"xcrun xcresulttool get test-results unknown --path run.xcresult",
+		"xcrun xcresulttool get log --path run.xcresult --output-path=log.txt",
+		"xcrun xcresulttool get log --path run.xcresult --type console --type=unknown",
+		"xcrun xcresulttool get log --path --compact",
+		"xcrun xcresulttool get log --path '@args'",
+		"xcrun xcresulttool get log --path *.xcresult",
+		"xcrun xcresulttool get log --path $BUNDLE",
+		"xcrun xcresulttool graph --path=run.xcresult --output=graph.txt",
+		"xcrun xcresulttool compare run.xcresult --baseline-path baseline.xcresult --external-diff",
+		"xcrun --toolchain Custom xcresulttool metadata get --path run.xcresult",
+	]) {
+		test(`requires approval despite broad rules: ${command}`, async () => {
+			const { result, selectCalls } = await invoke(
+				command,
+				createProject(["xcrun *"]),
+			);
+			assert.deepEqual(result, { block: true, reason: "Blocked by user" });
+			assert.equal(selectCalls.length, 1);
+		});
+	}
+
+	test("prompts only for the export stage", async () => {
+		const { result, selectCalls } = await invoke(
+			"xcrun xcresulttool get build-results --path run.xcresult && xcrun xcresulttool export attachments --path run.xcresult --output-path out",
+			createEmptyProject(),
+		);
+		assert.deepEqual(result, { block: true, reason: "Blocked by user" });
+		assert.equal(selectCalls.length, 1);
+		assert.match(selectCalls[0].message, /xcresulttool export/);
+	});
+
+	test("explicit denies override xcresulttool inspection defaults", async () => {
+		const cwd = createEmptyProject();
+		writePiPermissions(cwd, { deny: ["Bash(xcrun xcresulttool get *)"] });
+		const { result, selectCalls } = await invoke(
+			'xcrun "xcresulttool" get log --path run.xcresult',
+			cwd,
+		);
+		assert.deepEqual(result, {
+			block: true,
+			reason: 'Bash command matches deny rule "Bash(xcrun xcresulttool get *)"',
+		});
+		assert.deepEqual(selectCalls, []);
+	});
 });
 
 describe("actionlint default permissions", () => {
@@ -3582,6 +3887,148 @@ for (const command of [
 	});
 }
 
+describe("additional git -C inspection defaults", () => {
+	for (const command of [
+		"git -C repository show --no-textconv --no-show-signature --format=medium HEAD",
+		"git -C repository show --no-textconv --no-show-signature --oneline --stat HEAD",
+		"git -C 'repository with spaces' rev-parse --show-toplevel",
+		"git -C repository rev-parse --short=8 HEAD",
+		"git -C repository ls-files --stage -- src",
+		"git -C repository describe --tags --always HEAD",
+	]) {
+		test(`auto-allows ${command}`, async () => {
+			const { result, selectCalls } = await invoke(command, createProject([]));
+			assert.equal(result, undefined);
+			assert.deepEqual(selectCalls, []);
+		});
+	}
+
+	const show =
+		"git -C repository show --no-textconv --no-show-signature --format=medium";
+	for (const command of [
+		"git -C repository show HEAD",
+		"git -C repository show --no-textconv --no-show-signature HEAD",
+		"git -C repository show HEAD\u00a0--no-textconv --no-show-signature --format=medium",
+		`${show} --output=out.patch HEAD`,
+		`${show} --ext-diff HEAD`,
+		`${show} --textconv HEAD`,
+		`${show} --textcon HEAD`,
+		`${show} --show-signature HEAD`,
+		`${show} --format=%G? HEAD`,
+		`${show} --format='%G?' HEAD`,
+		`${show} --remerge-diff HEAD`,
+		"git -C repository describe --dirty=local",
+		"git -C repository describe --broken",
+		"git -C repository rev-parse --help",
+		"git -C repository ls-files --unknown",
+		"git -C repository ls-files @args",
+		"git -C repository ls-files *",
+		"git -C repository -c core.pager=custom show HEAD",
+	]) {
+		test(`keeps ${command} behind approval despite a broad rule`, async () => {
+			const { result, selectCalls } = await invoke(
+				command,
+				createProject(["git *"]),
+			);
+			assert.deepEqual(result, { block: true, reason: "Blocked by user" });
+			assert.equal(selectCalls.length, 1);
+		});
+	}
+
+	test("prompts only for the unapproved stage", async () => {
+		const { result, selectCalls } = await invoke(
+			"git -C repository ls-files && git -C repository describe --dirty",
+			createProject([]),
+		);
+		assert.deepEqual(result, { block: true, reason: "Blocked by user" });
+		assert.equal(selectCalls.length, 1);
+		assert.match(selectCalls[0].message, /describe --dirty/);
+	});
+
+	test("preserves explicit denies", async () => {
+		const cwd = createEmptyProject();
+		writePiPermissions(cwd, { deny: ["Bash(git -C repository ls-files *)"] });
+		const { result, selectCalls } = await invoke(
+			"git -C repository ls-files",
+			cwd,
+		);
+		assert.deepEqual(result, {
+			block: true,
+			reason:
+				'Bash command matches deny rule "Bash(git -C repository ls-files *)"',
+		});
+		assert.deepEqual(selectCalls, []);
+	});
+});
+
+describe("Git reference, attribute, and object inspection defaults", () => {
+	for (const prefix of ["git", `git -C 'repository with spaces'`]) {
+		for (const args of [
+			"check-ref-format --branch feature/example",
+			"check-ref-format --normalize --allow-onelevel refs/heads/example",
+			"check-attr --all -- 'file with spaces'",
+			"check-attr --source=HEAD diff -- src",
+			"count-objects -vH",
+			"name-rev --name-only --refs='refs/heads/*' HEAD",
+		]) {
+			const command = `${prefix} ${args}`;
+			test(`auto-allows ${command}`, async () => {
+				const { result, selectCalls } = await invoke(
+					command,
+					createEmptyProject(),
+				);
+				assert.equal(result, undefined);
+				assert.deepEqual(selectCalls, []);
+			});
+		}
+	}
+
+	for (const command of [
+		"git check-ref-format --help",
+		"git -C repository check-attr --unknown -- src",
+		"git check-attr diff @args",
+		"git -C repository check-attr diff src/*",
+		"git check-attr --source --all -- src",
+		"git count-objects --output=report.txt",
+		"git count-objects -- unexpected",
+		"git name-rev --refs --unknown HEAD",
+		"git name-rev --refs= HEAD",
+		"git --paginate name-rev HEAD",
+		"git -C repository -c core.pager=custom count-objects",
+		`git -C repository 'name-rev' '--h'elp`,
+	]) {
+		test(`keeps ${command} behind approval despite a broad rule`, async () => {
+			const { result, selectCalls } = await invoke(
+				command,
+				createProject(["git *"]),
+			);
+			assert.deepEqual(result, { block: true, reason: "Blocked by user" });
+			assert.equal(selectCalls.length, 1);
+		});
+	}
+
+	test("prompts only for the unapproved stage", async () => {
+		const { result, selectCalls } = await invoke(
+			"git count-objects -v && git name-rev --unknown HEAD",
+			createEmptyProject(),
+		);
+		assert.deepEqual(result, { block: true, reason: "Blocked by user" });
+		assert.equal(selectCalls.length, 1);
+		assert.match(selectCalls[0].message, /name-rev --unknown/);
+	});
+
+	test("preserves explicit denies", async () => {
+		const cwd = createEmptyProject();
+		writePiPermissions(cwd, { deny: ["Bash(git count-objects *)"] });
+		const { result, selectCalls } = await invoke("git count-objects -v", cwd);
+		assert.deepEqual(result, {
+			block: true,
+			reason: 'Bash command matches deny rule "Bash(git count-objects *)"',
+		});
+		assert.deepEqual(selectCalls, []);
+	});
+});
+
 test("auto-allows git range-diff without a project rule", async () => {
 	const projectDirectory = createProject([]);
 	const { result, selectCalls } = await invoke(
@@ -3591,6 +4038,75 @@ test("auto-allows git range-diff without a project rule", async () => {
 
 	assert.equal(result, undefined);
 	assert.deepEqual(selectCalls, []);
+});
+
+describe("GitHub repository listing defaults", () => {
+	for (const command of [
+		"gh repo list",
+		"gh repo ls cli",
+		"gh repo list my-org --limit 25 --visibility=public --source --no-archived=true",
+		"gh repo list --topic typescript --topic=test --archived=false --fork=false",
+		"gh repo ls cli -L10 -lGo --json name,url",
+		"gh repo list cli --json name -t '{{range .}}{{.name}}{{end}}'",
+		`g'h' r'epo' l's' cli --json=nameWithOwner`,
+		"gh repo list --help=true",
+	]) {
+		test(`auto-allows ${command}`, async () => {
+			const { result, selectCalls } = await invoke(
+				command,
+				createEmptyProject(),
+			);
+			assert.equal(result, undefined);
+			assert.deepEqual(selectCalls, []);
+		});
+	}
+
+	for (const command of [
+		"gh repo list --unknown",
+		"gh repo list --limit --archived",
+		"gh repo list --limit=10 --limit=all",
+		"gh repo list --archived=false --archived=maybe",
+		"gh repo list --visibility=unlisted",
+		"gh repo list --json=",
+		"gh repo list --output=results.json",
+		"gh repo list --json name --jq '.[] | .name'",
+		"gh repo list --json name --jq 'env'",
+		"gh repo ls --json name -qenv",
+		"gh repo list cli @args",
+		"gh repo list cli other-org",
+		"gh repo list $OWNER",
+		"gh repo list *",
+	]) {
+		test(`requires approval despite broad rules: ${command}`, async () => {
+			const { result, selectCalls } = await invoke(
+				command,
+				createProject(["gh *"]),
+			);
+			assert.deepEqual(result, { block: true, reason: "Blocked by user" });
+			assert.equal(selectCalls.length, 1);
+		});
+	}
+
+	test("prompts only for the unapproved stage", async () => {
+		const { result, selectCalls } = await invoke(
+			"gh repo list cli && gh repo list --json name --jq env",
+			createEmptyProject(),
+		);
+		assert.deepEqual(result, { block: true, reason: "Blocked by user" });
+		assert.equal(selectCalls.length, 1);
+		assert.match(selectCalls[0].message, /--jq env/);
+	});
+
+	test("preserves explicit denies for the alias", async () => {
+		const cwd = createEmptyProject();
+		writePiPermissions(cwd, { deny: ["Bash(gh repo ls *)"] });
+		const { result, selectCalls } = await invoke('gh repo "ls" cli', cwd);
+		assert.deepEqual(result, {
+			block: true,
+			reason: 'Bash command matches deny rule "Bash(gh repo ls *)"',
+		});
+		assert.deepEqual(selectCalls, []);
+	});
 });
 
 describe("GitHub stack permissions", () => {
