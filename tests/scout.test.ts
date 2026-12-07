@@ -202,6 +202,29 @@ test("scope escape is blocked for read, search, and list", async () => {
 	assert.equal((await ask())?.isError, undefined);
 });
 
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+	"search preserves matching lines and flags incomplete results when a file is unreadable",
+	async () => {
+		await writeFile(join(cwd, "src", "unreadable.ts"), "not readable\n", {
+			mode: 0o000,
+		});
+		const { ask, streamSimple } = setup((_selected, context) =>
+			context.messages.length === 2
+				? response([toolCall("search", { query: "const answer" })], "toolUse")
+				: response([{ type: "text", text: "Scout finished." }]),
+		);
+
+		await ask();
+		const search = streamSimple.mock.calls[1][1].messages.find(
+			(message) => message.role === "toolResult",
+		);
+		assert.equal(search?.isError, false);
+		const text = JSON.stringify(search?.content);
+		assert.match(text, /src[/\\]entry\.ts:2:/);
+		assert.match(text, /search incomplete/i);
+	},
+);
+
 test("scope must resolve to a directory inside the workspace before any model call", async () => {
 	await symlink("..", join(cwd, "escape"));
 	const { ask, streamSimple } = setup(() => response([]));

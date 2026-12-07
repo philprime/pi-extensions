@@ -189,8 +189,15 @@ function scoutTools(workspace: string, scope: string): AgentTool[] {
 				return toolText(limitedText(stdout.trimEnd(), 80, 12_000));
 			} catch (error) {
 				signal?.throwIfAborted();
-				const code = (error as { code?: number | string }).code;
+				const { code, stdout } = error as {
+					code?: number | string;
+					stdout?: string;
+				};
 				if (code === 1) return toolText("No matches found.");
+				if (code === 2 && stdout?.trim())
+					return toolText(
+						`${limitedText(stdout.trimEnd(), 80, 12_000)}\n[Search incomplete: ripgrep could not search some paths.]`,
+					);
 				if (code === "ENOENT")
 					throw new Error("Scout search requires ripgrep (rg) on PATH.");
 				if (code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER")
