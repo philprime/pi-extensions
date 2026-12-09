@@ -2701,7 +2701,6 @@ describe("xcrun xcresulttool inspection permissions", () => {
 	}
 
 	for (const command of [
-		"xcrun xcresulttool export attachments --path run.xcresult --output-path /tmp/attachments",
 		"xcrun xcresulttool merge --output-path=merged.xcresult first.xcresult second.xcresult",
 		"xcrun xcresulttool metadata addExternalLocation --path run.xcresult --identifier ref --link example",
 		"xcrun xcresulttool get attachments --path run.xcresult",
@@ -2726,9 +2725,9 @@ describe("xcrun xcresulttool inspection permissions", () => {
 		});
 	}
 
-	test("prompts only for the export stage", async () => {
+	test("prompts only for the unsupported export stage", async () => {
 		const { result, selectCalls } = await invoke(
-			"xcrun xcresulttool get build-results --path run.xcresult && xcrun xcresulttool export attachments --path run.xcresult --output-path out",
+			"xcrun xcresulttool get build-results --path run.xcresult && xcrun xcresulttool export object --path run.xcresult --output-path out",
 			createEmptyProject(),
 		);
 		assert.deepEqual(result, { block: true, reason: "Blocked by user" });
@@ -2746,6 +2745,72 @@ describe("xcrun xcresulttool inspection permissions", () => {
 		assert.deepEqual(result, {
 			block: true,
 			reason: 'Bash command matches deny rule "Bash(xcrun xcresulttool get *)"',
+		});
+		assert.deepEqual(selectCalls, []);
+	});
+});
+
+describe("xcresulttool attachment export permissions", () => {
+	for (const command of [
+		"xcrun xcresulttool export attachments --path .build/screenshots/captures/59f77d79-8ca2-4a09-b904-541b5174264b/en-US.xcresult --output-path /tmp/audiopatch-store-first-captures",
+		"xcrun xcresulttool export attachments --path=run.xcresult --output-path=/tmp/attachments",
+		"xcrun --sdk macosx 'xcresulttool' export attachments --path 'My Tests.xcresult' --output-path '/tmp/My Captures' --test-id 'Tests/testExample()' --only-failures --filter '*.png'",
+		"xcrun xcresulttool export attachments --path run.xcresult --path=other.xcresult --output-path out --output-path=other --schema --schema-version=0.5.0",
+		"xcrun xcresulttool export attachments --path run.xcresult --output-path out && xcrun xcresulttool get build-results --path run.xcresult",
+	]) {
+		test(`auto-allows ${command}`, async () => {
+			const { result, selectCalls } = await invoke(
+				command,
+				createEmptyProject(),
+			);
+			assert.equal(result, undefined);
+			assert.deepEqual(selectCalls, []);
+		});
+	}
+
+	for (const command of [
+		"xcrun xcresulttool export object --path run.xcresult --output-path out",
+		"xcrun xcresulttool export attachments --path run.xcresult --output-path out --unknown",
+		"xcrun xcresulttool export attachments --path run.xcresult --output-path out --output-path=",
+		"xcrun xcresulttool export attachments --path run.xcresult --output-path --only-failures",
+		"xcrun xcresulttool export attachments --path run.xcresult --output-path out @args",
+		"xcrun xcresulttool export attachments --path run.xcresult --output-path '$OUTPUT' --filter @args",
+		"xcrun xcresulttool export attachments --path $BUNDLE --output-path out",
+		"xcrun xcresulttool export attachments --path *.xcresult --output-path out",
+		"xcrun xcresulttool export attachments --path run.xcresult --output-path out --filter *.png",
+		"xcrun --toolchain Custom xcresulttool export attachments --path run.xcresult --output-path out",
+	]) {
+		test(`requires approval despite broad rules: ${command}`, async () => {
+			const { result, selectCalls } = await invoke(
+				command,
+				createProject(["xcrun *"]),
+			);
+			assert.deepEqual(result, { block: true, reason: "Blocked by user" });
+			assert.equal(selectCalls.length, 1);
+		});
+	}
+
+	test("prompts only for the unsafe stage after an attachment export", async () => {
+		const { result, selectCalls } = await invoke(
+			"xcrun xcresulttool export attachments --path run.xcresult --output-path out && xcrun xcresulttool merge --output-path merged.xcresult run.xcresult",
+			createEmptyProject(),
+		);
+		assert.deepEqual(result, { block: true, reason: "Blocked by user" });
+		assert.equal(selectCalls.length, 1);
+		assert.match(selectCalls[0].message, /xcresulttool merge/);
+	});
+
+	test("explicit denies override attachment export defaults", async () => {
+		const cwd = createEmptyProject();
+		writePiPermissions(cwd, { deny: ["Bash(xcrun xcresulttool export *)"] });
+		const { result, selectCalls } = await invoke(
+			'xcrun "xcresulttool" export attachments --path run.xcresult --output-path out',
+			cwd,
+		);
+		assert.deepEqual(result, {
+			block: true,
+			reason:
+				'Bash command matches deny rule "Bash(xcrun xcresulttool export *)"',
 		});
 		assert.deepEqual(selectCalls, []);
 	});

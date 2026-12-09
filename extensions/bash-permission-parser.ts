@@ -1709,6 +1709,21 @@ function isReadOnlyXcresulttoolCommand(words: string[]): boolean {
 	const schemaVersion = /^\d+\.\d+\.\d+$/;
 	const schemaOptions = { "--schema-version": schemaVersion };
 	const schemaFlags = [...help, "--schema", "--compact"];
+	// Attachment extraction is an explicit exception to read-only defaults.
+	if (action === "export" && resource === "attachments") {
+		return hasOnlyInspectionOptions(
+			words.slice(2),
+			[...help, "--schema", "--only-failures"],
+			{
+				...schemaOptions,
+				"--path": null,
+				"--output-path": null,
+				"--test-id": null,
+				"--filter": null,
+			},
+			false,
+		);
+	}
 	if (action === "get") {
 		if (resource === "test-results") {
 			const details = ["test-details", "activities", "metrics"].includes(
