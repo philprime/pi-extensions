@@ -1941,6 +1941,59 @@ function isBlockedSentryCommand(words: string[], command: string): boolean {
 	);
 }
 
+function isAllowedGitWorkspaceCommand(command: string): boolean {
+	const words = literalLintWords(command.replace(/\\\r?\n/g, ""));
+	if (!words || words.some((word) => word.startsWith("@"))) return false;
+	let index = 1;
+	if (words[index] === "-C") {
+		if (!words[index + 1] || words[index + 1].startsWith("-")) return false;
+		index += 2;
+	}
+	if (words[0] !== "git") return false;
+	const action = words[index++];
+	const args = words.slice(index);
+	if (action === "add") {
+		const separator = args.indexOf("--");
+		return hasOnlyInspectionOptions(
+			separator < 0 ? args : args.slice(0, separator),
+			[
+				"-n",
+				"--dry-run",
+				"-v",
+				"--verbose",
+				"-u",
+				"--update",
+				"-N",
+				"--intent-to-add",
+				"-A",
+				"--all",
+				"--ignore-removal",
+			],
+			{},
+		);
+	}
+	if (action === "switch") {
+		return hasOnlyInspectionOptions(
+			args,
+			[
+				"-",
+				"-d",
+				"--detach",
+				"-q",
+				"--quiet",
+				"--no-guess",
+				"--no-recurse-submodules",
+				"--no-overwrite-ignore",
+				"--progress",
+				"--no-progress",
+			],
+			{ "-c": null, "--create": null },
+			true,
+		);
+	}
+	return false;
+}
+
 function isReadOnlyGitBranchCommand(args: string[]): boolean {
 	if (args.some((word) => word.startsWith("@"))) return false;
 	return hasOnlyInspectionOptions(
@@ -2301,6 +2354,8 @@ function isBlockedCommand(command: string, cwd: string): boolean {
 		const subcommand = gitSubcommand(words);
 		return (
 			(subcommand !== undefined && BLOCKED_GIT_SUBCOMMANDS.has(subcommand)) ||
+			((subcommand === "add" || subcommand === "switch") &&
+				!isAllowedGitWorkspaceCommand(command)) ||
 			(GIT_METADATA_INSPECTION_COMMANDS.has(subcommand ?? "") &&
 				!isReadOnlyGitMetadataCommand(command)) ||
 			(words[1] === "-C" &&
@@ -2705,6 +2760,7 @@ function isAllowedSimpleCommand(
 			isReadOnlyGitDirectoryCommand(parsed.command) ||
 			isReadOnlyGitMetadataCommand(parsed.command) ||
 			isReadOnlyGitInspectionCommand(parsed.command) ||
+			isAllowedGitWorkspaceCommand(parsed.command) ||
 			[...rules, ...sessionRules].some((rule) =>
 				commandMatchesRule(parsed.command, rule),
 			))

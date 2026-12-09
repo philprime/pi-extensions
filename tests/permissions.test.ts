@@ -2521,6 +2521,95 @@ describe("binary development tool permissions", () => {
 	}
 });
 
+describe("git staging and switching defaults", () => {
+	for (const command of [
+		"git add file.txt",
+		"git add 'file with spaces.txt' second.txt",
+		"git add -- -file.txt",
+		"git add .",
+		"git add -A",
+		"git add --all --verbose",
+		"git add -u",
+		"git add --intent-to-add file.txt",
+		"git -C 'another repo' add --dry-run file.txt",
+		"git switch feature",
+		"git switch -",
+		"git switch -c feature",
+		"git switch --create=feature main",
+		"git switch --detach HEAD",
+		"git -C repo switch --no-guess --quiet feature",
+		"git -C repository switch log",
+		"git add file.txt && git switch feature",
+	]) {
+		test(`auto-allows ${command}`, async () => {
+			const { result, selectCalls } = await invoke(
+				command,
+				createEmptyProject(),
+			);
+			assert.equal(result, undefined);
+			assert.deepEqual(selectCalls, []);
+		});
+	}
+
+	for (const command of [
+		"git add --force ignored.env",
+		"git add -f ignored.env",
+		"git add --edit file.txt",
+		"git add -p file.txt",
+		"git add --pathspec-from-file=args",
+		"git add --unknown file.txt",
+		"git add @args",
+		"git add $FILES",
+		"git add *.txt",
+		"git -c core.sshCommand=evil add file.txt",
+		"git switch --discard-changes feature",
+		"git switch -f feature",
+		"git switch -C feature",
+		"git switch --force-create=feature",
+		"git switch --ignore-other-worktrees feature",
+		"git switch --recurse-submodules feature",
+		"git switch --merge feature",
+		"git switch --unknown feature",
+		"git switch --create= feature",
+		"git switch -c --detach",
+		"git switch $BRANCH",
+		"git switch @args",
+		"git -c core.hooksPath=/tmp/hooks switch feature",
+	]) {
+		test(`requires approval despite broad rules: ${command}`, async () => {
+			const { result, selectCalls } = await invoke(
+				command,
+				createProject(["git *"]),
+			);
+			assert.deepEqual(result, { block: true, reason: "Blocked by user" });
+			assert.equal(selectCalls.length, 1);
+		});
+	}
+
+	test("prompts only for the destructive stage", async () => {
+		const { result, selectCalls } = await invoke(
+			"git add file.txt && git switch --discard-changes feature",
+			createEmptyProject(),
+		);
+		assert.deepEqual(result, { block: true, reason: "Blocked by user" });
+		assert.equal(selectCalls.length, 1);
+		assert.match(selectCalls[0].message, /git switch --discard-changes/);
+	});
+
+	for (const command of ["git add file.txt", "git switch feature"]) {
+		test(`explicit denies override defaults: ${command}`, async () => {
+			const cwd = createEmptyProject();
+			writePiPermissions(cwd, { deny: ["Bash(git *)"] });
+			const { result, selectCalls } = await invoke(command, cwd);
+			assert.deepEqual(result, {
+				block: true,
+				reason: 'Bash command matches deny rule "Bash(git *)"',
+			});
+			assert.deepEqual(selectCalls, []);
+		});
+	}
+});
+
 describe("xcrun inspection wrappers", () => {
 	for (const command of [
 		"xcrun nm -gU app",
@@ -3873,7 +3962,7 @@ for (const command of [
 
 for (const command of [
 	"git -C repository checkout diff",
-	"git -C repository switch log",
+	"git -C repository switch --discard-changes log",
 	"git -C repository branch status",
 	"git -C repository -c core.pager=custom log",
 	"git -C repository push origin main",
