@@ -32,6 +32,7 @@ const RESEARCH_CLI_ALLOW_RULES = [
 	"gh kit agent --help",
 	"gh kit agent skills --help",
 	"gh kit pr comments:*",
+	"gh kit repo file view --help",
 	"gh kit workflows logs:*",
 	"gh kit agent skills list:*",
 	"gh kit agent skills get:*",
@@ -748,6 +749,29 @@ function isReadOnlyAppleDocsCommand(command: string): boolean {
 			supportOptions[subcommand],
 			false,
 		)
+	);
+}
+
+function isReadOnlyGhKitRepoFileViewCommand(command: string): boolean {
+	if (/[^\S \t]/.test(command)) return false;
+	const words = literalLintWords(command);
+	if (
+		!words ||
+		!["gh", "kit", "repo", "file", "view"].every(
+			(word, index) => words[index] === word,
+		)
+	)
+		return false;
+
+	const literalValue = /^[^@-]/;
+	let paths = 0;
+	return (
+		hasOnlyInspectionOptions(
+			words.slice(5),
+			[],
+			{ "-R": literalValue, "--repo": literalValue, "--ref": literalValue },
+			(word) => literalValue.test(word) && ++paths === 1,
+		) && paths === 1
 	);
 }
 
@@ -1831,6 +1855,7 @@ function isReadOnlyCliCommand(command: string): boolean {
 		isReadOnlyAppleDocsCommand(command) ||
 		isReadOnlyResearchCliHelpCommand(words) ||
 		isReadOnlyGhStackCommand(words) ||
+		isReadOnlyGhKitRepoFileViewCommand(command) ||
 		isReadOnlyGhHelpCommand(words) ||
 		isReadOnlyGhRepoListCommand(command) ||
 		isReadOnlyApiHelpCommand(words) ||
@@ -2302,6 +2327,7 @@ function isBlockedCommand(command: string, cwd: string): boolean {
 	if (name === "gh" && words[1] === "kit") {
 		return !(
 			isReadOnlyResearchCliHelpCommand(words) ||
+			isReadOnlyGhKitRepoFileViewCommand(command) ||
 			RESEARCH_CLI_ALLOW_RULES.some((rule) => commandMatchesRule(command, rule))
 		);
 	}

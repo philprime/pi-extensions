@@ -4632,6 +4632,77 @@ describe("safe signing, documentation, GitHub kit, and OpenSSL inspection", () =
 	});
 });
 
+describe("gh kit repository file permissions", () => {
+	const view = "gh kit repo file view";
+	const readRunnerFile = `${view} images/macos/xcode-27-arm64-Readme.md -R actions/runner-images`;
+
+	for (const command of [
+		readRunnerFile,
+		`${view} 'docs/Getting Started.md' --repo='owner/repo' --ref main --ref=v1`,
+		"gh kit repo --help",
+		"gh kit repo file --help",
+		`${view} --help`,
+	]) {
+		test(`allows without project rules: ${command}`, async () => {
+			const { result, selectCalls } = await invoke(command, createProject([]));
+			assert.equal(result, undefined);
+			assert.deepEqual(selectCalls, []);
+		});
+	}
+
+	test("allows the reported command to redirect output to /tmp with a broad rule", async () => {
+		const outputDirectory = createEmptyProject("/tmp");
+		const { result, selectCalls } = await invoke(
+			`${readRunnerFile} > ${outputDirectory}/runner.md`,
+			createProject(["gh kit *"]),
+		);
+		assert.equal(result, undefined);
+		assert.deepEqual(selectCalls, []);
+	});
+
+	for (const command of [
+		`${view} README.md --output=result.md`,
+		`${view} README.md '--unknown'`,
+		`${view} README.md --ref`,
+		`${view} README.md --ref=@options.txt`,
+		`${view} @options.txt`,
+		`${view} README.md other.md`,
+		`${view} docs/*.md`,
+		`${view} $FILE`,
+		`${readRunnerFile} > .git/config`,
+		"gh kit repo file download README.md",
+	]) {
+		for (const rules of [[], ["gh kit *", "gh kit repo file view *"]]) {
+			test(`requires approval (${rules.length ? "broad rules" : "defaults"}): ${command}`, async () => {
+				const { result, selectCalls } = await invoke(
+					command,
+					createProject(rules),
+				);
+				assert.deepEqual(result, { block: true, reason: "Blocked by user" });
+				assert.equal(selectCalls.length, 1);
+			});
+		}
+	}
+
+	test("only prompts for the unsafe stage of a compound", async () => {
+		const { result, selectCalls } = await invoke(
+			`${readRunnerFile} && gh kit workflows cancel-all --pr 123`,
+			createProject(["gh kit *"]),
+		);
+		assert.deepEqual(result, { block: true, reason: "Blocked by user" });
+		assert.equal(selectCalls.length, 1);
+		assert.match(selectCalls[0].message, /gh kit workflows cancel-all/);
+	});
+
+	test("explicit denies override repository file defaults", async () => {
+		const cwd = createProject([]);
+		writePiPermissions(cwd, { deny: ["Bash(gh kit repo file view *)"] });
+		const { result, selectCalls } = await invoke(readRunnerFile, cwd);
+		assert.equal((result as { block: boolean }).block, true);
+		assert.deepEqual(selectCalls, []);
+	});
+});
+
 describe("apple-docs read-only permissions", () => {
 	for (const command of [
 		"apple-docs support view --path help/app-store-connect/reference/in-app-purchases-and-subscriptions/in-app-purchase-information --agent",
