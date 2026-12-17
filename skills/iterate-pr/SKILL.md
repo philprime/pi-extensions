@@ -1,11 +1,11 @@
 ---
 name: iterate-pr
-description: Iterates on an existing pull request by fetching current feedback and CI status, fixing actionable feedback before investigating CI failures, and waiting only for CI. Use for review feedback, PR CI failures, green-check loops, or after pushing fixes.
+description: Iterate on an existing pull request when asked to address review feedback, fix CI failures, or run a green-check loop. Prioritize actionable feedback and wait only for CI when an iteration loop is requested.
 ---
 
 # Iterate PR
 
-Run from the target repository root with authenticated `gh` and `jq`. Use standard read-only `gh` commands directly and fixed-operation wrappers for GraphQL. Substitute the absolute skill directory for `<skill>` when invoking wrappers.
+Run from the target repository root with authenticated `gh` and `jq`. A request to inspect feedback or CI does not authorize edits, commits, pushes, or waiting for CI. A push alone does not start a new iteration. Use `gh-kit` for direct review comment inspection and CI job logs. Use the fixed GraphQL wrappers for the combined feedback snapshot, thread metadata, and authorized replies. Invoke the bundled fetch script directly by its absolute path, not through `bash` or a copy in the working tree. Substitute the absolute skill directory for `<skill>` when invoking wrappers.
 
 ## Workflow
 
@@ -24,6 +24,8 @@ Stop if no PR exists or the branch needs a rebase. Leave draft status unchanged 
 gh pr checks NUMBER --json name,bucket,state,description,workflow,link
 ```
 
+Read the PR description, review summaries, discussion comments, and full thread replies in the snapshot before acting. Priority buckets classify the opening comments. Use later replies and clarifications to decide what is still actionable.
+
 `gh pr checks` exits with status 8 while checks are pending and can exit nonzero for failures. Inspect its JSON output instead of treating those statuses as command errors.
 
 3. Decide whether current feedback requires changes:
@@ -35,19 +37,12 @@ gh pr checks NUMBER --json name,bucket,state,description,workflow,link
 
 If you make feedback fixes, go straight to step 5. Do not open failed logs or investigate CI failures for the revision you are about to replace.
 
-4. If feedback does not require changes, investigate and fix actionable failed checks. Use the check link or list recent runs for the PR branch, and inspect logs for the current PR head:
+4. If feedback does not require changes, investigate actionable failed checks. Resolve the job ID from the check link or via `gh run view RUN_ID --json jobs,headSha`. Verify that the run matches the current PR head, then use `gh kit workflows logs --job JOB_ID`. State the cause before making an authorized edit and add focused tests when needed.
 
-```bash
-gh run list --branch HEAD_REF --limit 20 --json databaseId,name,status,conclusion,headSha,url
-gh run view RUN_ID --log-failed
-```
-
-State the cause before editing, fix it, and add focused tests when needed.
-
-5. Verify locally, then commit and push authorized fixes. Return to step 2 for the new revision. Discard CI failures from the previous revision.
+5. Verify locally and commit or push only within the requested scope. If a pushed revision is part of the requested loop, return to step 2 and discard CI failures from the previous revision. If publishing is outside scope, report the local result and stop.
 
 6. If neither feedback nor failures require changes, handle the current CI state:
-   - While actionable checks are pending, poll only CI every 30 seconds. When an actionable check fails or none remain pending, return to step 2 for a fresh snapshot.
+   - Poll pending actionable checks every 30 seconds only when the user requested a CI wait or iteration loop. When an actionable check fails or none remain pending, return to step 2 for a fresh snapshot. Otherwise, report pending checks without waiting.
    - Report success when actionable checks pass and no actionable feedback remains. Do not wait for new feedback or informational bots. Report human gates (review, approval, or draft readiness) rather than waiting on them. If no checks are registered, report that and note whether the PR is a draft.
 
 ## Review replies and resolution

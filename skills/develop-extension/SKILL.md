@@ -17,9 +17,9 @@ Use its examples and the installed package types for API details. Do not copy th
 
 ## Inspect First
 
-1. Read the extension and its matching test file.
-2. Read `~/.pi/agent/settings.json` to understand global configuration.
-3. Read `package.json` for the installed Pi version and available scripts.
+1. Read the repository's `AGENTS.md`, the extension, and its matching tests.
+2. Inspect only relevant fields in `~/.pi/agent/settings.json` if the behavior depends on global configuration.
+3. Read `package.json` for the Pi version and available scripts.
 
 ## Workflow
 
@@ -64,7 +64,7 @@ Keep the permission boundary fail-closed:
 - For top-level newline, `;`, `&&`, `||`, and `|`, skip allowlisted stages and prompt for every remaining command in order.
 - Keep `Yes`, `Yes, and don’t ask again`, and `No` available for every prompted command.
 - Stop and block the full input when the user declines any command.
-- Treat unsupported syntax, including redirections, backticks, parentheses, command substitutions, and unbalanced quotes, as one command requiring approval.
+- Treat unsupported syntax as one command requiring approval, including unsupported redirections, backticks, parentheses, command substitutions, and unbalanced quotes.
 - Never broaden an allow rule based on an entire multi-command script.
 
 Avoid regex-only shell splitting. Quote and escape handling must prevent quoted separators and escaped newlines from creating false command boundaries. Add regression tests for every new syntax form before changing the scanner.

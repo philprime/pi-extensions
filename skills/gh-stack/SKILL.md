@@ -80,7 +80,7 @@ For linking alone, prefer verified existing PR URLs. Branch arguments to `link` 
 
 ### Address Feedback or Restack
 
-Read the affected PR's description and review discussion. Check out that layer, implement and verify the requested fix, and commit when authorized. Then cascade-rebase descendants before publishing. Use `rebase --no-trunk` when only inter-layer updates are needed. `--upstack` limits rebasing from the current layer toward the top, and `--downstack` limits it from trunk through the current layer.
+Read the affected PR's description and review discussion. Use `gh-kit` for review comments or CI logs and `iterate-pr` for an explicitly requested feedback and CI loop. Check out that layer, implement and verify the requested fix, and commit when authorized. Then cascade-rebase descendants before publishing. Use `rebase --no-trunk` when only inter-layer updates are needed. `--upstack` limits rebasing from the current layer toward the top, and `--downstack` limits it from trunk through the current layer.
 
 On a rebase conflict, resolve and stage only the intended files in the reported worktree, then run:
 

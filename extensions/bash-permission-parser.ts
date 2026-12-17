@@ -1,10 +1,15 @@
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import type {
 	BashPermissionRequest,
 	BashPermissionResult,
 } from "./bash-permission-check.ts";
+
+const PR_FEEDBACK_SCRIPT = fileURLToPath(
+	new URL("../skills/iterate-pr/scripts/fetch-pr-feedback.sh", import.meta.url),
+);
 
 const RESEARCH_CLI_ALLOW_RULES = [
 	"apple-docs --help",
@@ -749,6 +754,19 @@ function isReadOnlyAppleDocsCommand(command: string): boolean {
 			supportOptions[subcommand],
 			false,
 		)
+	);
+}
+
+function isReadOnlyPrFeedbackCommand(command: string): boolean {
+	if (/[^\S \t]/.test(command)) return false;
+	const words = literalLintWords(command);
+	if (words?.[0] !== PR_FEEDBACK_SCRIPT) return false;
+	return (
+		words.length === 1 ||
+		(words.length === 2 && words[1] === "--help") ||
+		(words.length === 3 &&
+			words[1] === "--pr" &&
+			/^[1-9][0-9]*$/.test(words[2]))
 	);
 }
 
@@ -1855,6 +1873,7 @@ function isReadOnlyCliCommand(command: string): boolean {
 		isReadOnlyAppleDocsCommand(command) ||
 		isReadOnlyResearchCliHelpCommand(words) ||
 		isReadOnlyGhStackCommand(words) ||
+		isReadOnlyPrFeedbackCommand(command) ||
 		isReadOnlyGhKitRepoFileViewCommand(command) ||
 		isReadOnlyGhHelpCommand(words) ||
 		isReadOnlyGhRepoListCommand(command) ||
@@ -2310,6 +2329,7 @@ function isBlockedCommand(command: string, cwd: string): boolean {
 		return !isWorkingDirectoryCommand(command, cwd);
 	if (name === "mktemp") return !isTemporaryCreationCommand(command);
 	if (name === undefined) return false;
+	if (name === PR_FEEDBACK_SCRIPT) return !isReadOnlyPrFeedbackCommand(command);
 	if (BLOCKED_FIRST_WORDS.has(name)) return true;
 	if (BINARY_INSPECTION_TOOLS.has(name))
 		return !isReadOnlyBinaryCommand(command);
