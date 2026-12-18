@@ -33,7 +33,7 @@ Do not manage `agents.toml`, `agents.lock`, `.agents/`, provider settings, insta
 - Use repo-relative paths and exact commands.
 - Reference existing docs instead of copying them.
 - Prefer file-scoped test/lint/typecheck commands when available.
-- Do not restate formatter, linter, or typechecker config.
+- Do not restate global agent policy or formatter, linter, or typechecker configuration. Record the repository-specific rules, commands, and exceptions that change decisions here.
 - Do not list installed skills, plugin inventories, layout maps, or README inventories.
 - Do not add agent, tool, or AI attribution rules except to forbid attribution.
 - Do not add generic quality slogans or welcome text.

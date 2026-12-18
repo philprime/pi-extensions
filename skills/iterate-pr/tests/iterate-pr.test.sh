@@ -51,7 +51,10 @@ printf '0\n' > "$GH_API_CALL_COUNT_FILE"
 assert_jq() {
   local expression=$1
   local file=$2
-  jq -e "$expression" "$file" >/dev/null
+  if ! jq -e "$expression" "$file" >/dev/null; then
+    printf 'Assertion failed: %s\n' "$expression" >&2
+    return 1
+  fi
 }
 
 cat > "$GH_API_RESPONSE" <<'JSON'
@@ -61,6 +64,7 @@ cat > "$GH_API_RESPONSE" <<'JSON'
       "pullRequest": {
         "number": 123,
         "url": "https://github.example/pr/123",
+        "body": "Description of the proposed change.",
         "reviewDecision": "CHANGES_REQUESTED",
         "isDraft": false,
         "author": {"login": "author"},
@@ -88,6 +92,12 @@ cat > "$GH_API_RESPONSE" <<'JSON'
                     "body": "m: handle this edge case",
                     "url": "https://github.example/comment/1",
                     "author": {"login": "warden-bot"}
+                  },
+                  {
+                    "id": "PRRC_clarification",
+                    "body": "Only the empty case needs to change.",
+                    "url": "https://github.example/comment/5",
+                    "author": {"login": "reviewer"}
                   }
                 ]
               }
@@ -137,6 +147,56 @@ assert_jq '.summary == {"high":1,"medium":1,"low":1,"bot_comments":1,"resolved":
 assert_jq '.feedback.medium[0] | .thread_id == "PRRT_medium" and .review_bot == true' "$fetch_output"
 assert_jq '.feedback.low[0].self_authored == true' "$fetch_output"
 grep -q 'api graphql' "$GH_CALL_LOG"
+assert_jq '.pr.body == "Description of the proposed change."' "$fetch_output"
+assert_jq '.review_summaries == [{author:"reviewer",state:"CHANGES_REQUESTED",body:"This must be fixed"}]' "$fetch_output"
+assert_jq '.feedback.medium[0].replies == [{author:"reviewer",body:"Only the empty case needs to change.",url:"https://github.example/comment/5"}]' "$fetch_output"
+
+printf '0\n' > "$GH_API_CALL_COUNT_FILE"
+: > "$GH_CALL_LOG"
+jq '
+  .data.repository.pullRequest.reviewThreads |= (
+    .pageInfo = {hasNextPage:true,endCursor:"threads-2"}
+    | .nodes[0].comments.pageInfo = {hasNextPage:true,endCursor:"replies-2"}
+  )
+' "$GH_API_RESPONSE" > "$GH_API_RESPONSES_DIR/1.json"
+cat > "$GH_API_RESPONSES_DIR/2.json" <<'JSON'
+{
+  "data": {"repository":{"pullRequest":{"reviewThreads":{
+    "pageInfo":{"hasNextPage":false,"endCursor":null},
+    "nodes":[{
+      "id":"PRRT_later",
+      "isResolved":false,
+      "comments":{"nodes":[
+        {"body":"?","author":{"login":"second-reviewer"}},
+        {"body":"Please cover a separate scenario.","author":{"login":"second-reviewer"}}
+      ]}
+    }]
+  }}}}
+}
+JSON
+cat > "$GH_API_RESPONSES_DIR/3.json" <<'JSON'
+{
+  "data":{"node":{"comments":{
+    "pageInfo":{"hasNextPage":false,"endCursor":null},
+    "nodes":[{"body":"The empty case uses the default value.","author":{"login":"author"}}]
+  }}}
+}
+JSON
+"$scripts_dir/fetch-pr-feedback.sh" --pr 123 > "$fetch_output"
+assert_jq '[.feedback.medium[].thread_id] == ["PRRT_medium","PRRT_later"]' "$fetch_output"
+assert_jq '.feedback.medium[1].replies[0].body == "Please cover a separate scenario."' "$fetch_output"
+assert_jq '[.feedback.medium[0].replies[].body] == ["Only the empty case needs to change.","The empty case uses the default value."]' "$fetch_output"
+grep -q 'reviewThreadsCursor=threads-2' "$GH_CALL_LOG"
+grep -q 'threadId=PRRT_medium' "$GH_CALL_LOG"
+grep -q 'cursor=replies-2' "$GH_CALL_LOG"
+
+: > "$GH_CALL_LOG"
+if "$scripts_dir/fetch-pr-feedback.sh" --pr @review > "$fetch_output" 2> "$tmp_dir/fetch-error"; then
+  printf 'Non-numeric PR input unexpectedly succeeded\n' >&2
+  exit 1
+fi
+grep -q 'Expected a positive PR number' "$tmp_dir/fetch-error"
+[[ ! -s "$GH_CALL_LOG" ]]
 
 medium_reply_body="$tmp_dir/medium-reply.md"
 high_reply_body="$tmp_dir/high-reply.md"

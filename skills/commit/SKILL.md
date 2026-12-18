@@ -1,11 +1,11 @@
 ---
 name: commit
-description: Create focused conventional commits. Use for commit, git commit, save changes, commit message, or make a commit requests; inspect changes first, avoid unrelated files, and never add agent attribution.
+description: Create focused commits when asked to commit, or draft commit messages when asked for wording. Follow repository conventions, inspect changes, and keep unrelated files out.
 ---
 
 # Commit
 
-Create one focused, reviewable commit from the intended changes.
+Create one focused, reviewable commit from the intended changes. A request for a commit message alone is read-only: inspect the relevant diff and return the message without staging or committing.
 
 ## Workflow
 
@@ -16,12 +16,10 @@ git branch --show-current
 git status --short
 ```
 
-2. If on `main` or `master`, create a feature branch (use the `create-branch` skill) unless the user explicitly asked to commit there.
-3. Inspect the diff before staging or committing.
-4. Stage only intended files; do not use `git add .` unless the user explicitly wants every change included.
-5. Choose the commit type and scope from the staged diff.
-6. Commit only if there are staged changes.
-7. Keep the repository in a working state after the commit.
+2. For a commit request, stay on the current branch, including `main` or `master`. If an explicitly requested PR needs a feature branch, create it using `create-branch` before starting the commit workflow.
+3. Inspect the diff and recent commit messages. Stage only the intended changes, leaving unrelated staged or unstaged work untouched.
+4. Inspect the staged diff. Choose the commit type and scope from that diff. If it contains unrelated staged work, do not include or unstage it without authorization.
+5. Commit only if there are intended staged changes. Report the resulting commit.
 
 ## Message Format
 
@@ -33,7 +31,7 @@ git status --short
 <footer>
 ```
 
-Rules:
+Use these defaults where the repository does not specify its own conventions:
 
 - Header is required; body and footer are optional.
 - Scope is optional.

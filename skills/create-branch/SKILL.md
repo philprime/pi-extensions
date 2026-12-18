@@ -1,11 +1,11 @@
 ---
 name: create-branch
-description: Create a focused git branch with a conventional type/name. Use when asked to create a branch, new branch, start a branch, make a branch, switch to a new branch, or begin work from the default branch.
+description: Create a focused Git branch when explicitly requested or when an explicitly requested PR requires one. Use established repository conventions or the default naming pattern below.
 ---
 
 # Create Branch
 
-Create one branch for the current task. Keep the workflow non-interactive unless the user asks to choose the name.
+Create one authorized branch for the current task. Starting work on the default branch does not by itself authorize a new branch. Use the repository's naming rules when available. Keep the workflow non-interactive unless the user asks to choose the name.
 
 ## Workflow
 

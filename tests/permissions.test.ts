@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import permissionsExtension from "../extensions/permissions.ts";
 
@@ -4629,6 +4629,86 @@ describe("safe signing, documentation, GitHub kit, and OpenSSL inspection", () =
 			assert.equal((result as { block: boolean }).block, true);
 			assert.deepEqual(selectCalls, []);
 		}
+	});
+});
+
+describe("bundled PR feedback permissions", () => {
+	const fetch = fileURLToPath(
+		new URL(
+			"../skills/iterate-pr/scripts/fetch-pr-feedback.sh",
+			import.meta.url,
+		),
+	);
+	const quotedFetch = JSON.stringify(fetch);
+	const reply = JSON.stringify(
+		path.join(path.dirname(fetch), "reply-to-feedback.sh"),
+	);
+
+	for (const args of ["", " --help", " --pr '123'"]) {
+		test(`allows the bundled script with ${args || "no arguments"}`, async () => {
+			const { result, selectCalls } = await invoke(
+				`${quotedFetch}${args}`,
+				createProject([]),
+			);
+			assert.equal(result, undefined);
+			assert.deepEqual(selectCalls, []);
+		});
+	}
+
+	for (const args of [
+		" --pr @notes.txt",
+		" --pr $PR",
+		" --pr=123",
+		" --pr",
+		" --pr 123 --pr 456",
+		" --unknown",
+		" --pr 123 > .git/config",
+	]) {
+		test(`requires approval even under a broad rule for ${args}`, async () => {
+			const { result, selectCalls } = await invoke(
+				`${quotedFetch}${args}`,
+				createProject(["*"]),
+			);
+			assert.deepEqual(result, { block: true, reason: "Blocked by user" });
+			assert.equal(selectCalls.length, 1);
+		});
+	}
+
+	for (const command of [
+		"./fetch-pr-feedback.sh --pr 123",
+		"/tmp/fetch-pr-feedback.sh --pr 123",
+		`bash ${quotedFetch} --pr 123`,
+		`${reply} --help`,
+	]) {
+		test(`does not automatically allow ${command}`, async () => {
+			const { result, selectCalls } = await invoke(command, createProject([]));
+			assert.deepEqual(result, { block: true, reason: "Blocked by user" });
+			assert.equal(selectCalls.length, 1);
+		});
+	}
+
+	test("only prompts for the reply stage of a compound command", async () => {
+		const { result, selectCalls } = await invoke(
+			`${quotedFetch} --pr 123 && ${reply} --resolve PRRT_example`,
+			createProject([]),
+		);
+		assert.deepEqual(result, { block: true, reason: "Blocked by user" });
+		assert.equal(selectCalls.length, 1);
+		assert.match(selectCalls[0].message, /reply-to-feedback\.sh/);
+	});
+
+	test("preserves explicit deny precedence for the bundled script", async () => {
+		const cwd = createProject([]);
+		writePiPermissions(cwd, { deny: [`Bash(${quotedFetch} *)`] });
+		const { result, selectCalls } = await invoke(
+			`${quotedFetch} --pr 123`,
+			cwd,
+		);
+		assert.deepEqual(result, {
+			block: true,
+			reason: `Bash command matches deny rule "Bash(${quotedFetch} *)"`,
+		});
+		assert.deepEqual(selectCalls, []);
 	});
 });
 
