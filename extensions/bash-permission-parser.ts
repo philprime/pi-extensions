@@ -1780,6 +1780,8 @@ function isReadOnlyXcresulttoolCommand(words: string[]): boolean {
 					...schemaOptions,
 					"--path": null,
 					...(details ? { "--test-id": null } : {}),
+					// Explicit JSON selection is harmless even when unsupported by the tool.
+					...(detail === "summary" ? { "--format": ["json"] } : {}),
 				},
 				false,
 			);
@@ -2269,6 +2271,105 @@ function isReadOnlyGitMetadataCommand(command: string): boolean {
 	}
 }
 
+function isNonDestructiveGitFetchCommand(command: string): boolean {
+	const words = literalLintWords(command);
+	if (words?.[0] !== "git" || words.some((word) => word.startsWith("@")))
+		return false;
+	const subcommandIndex = words[1] === "-C" ? 3 : 1;
+	if (words[subcommandIndex] !== "fetch") return false;
+	const args = words.slice(subcommandIndex + 1);
+	const separator = args.indexOf("--");
+	const options = separator === -1 ? args : args.slice(0, separator);
+	const multiple = options.reduce(
+		(enabled, word) =>
+			word === "--no-multiple"
+				? false
+				: ["--multiple", "-m"].includes(word) || enabled,
+		false,
+	);
+	let operandCount = 0;
+	const remote = (word: string) =>
+		!word.includes("::") &&
+		(/^[A-Za-z0-9_./][A-Za-z0-9_./-]*$/.test(word) ||
+			/^(?:https?|ssh|git|file):\/\/[^\s]+$/.test(word) ||
+			(!word.includes("://") &&
+				/^(?:[A-Za-z0-9_.-]+@)?[A-Za-z0-9_.-]+:[A-Za-z0-9_./-]+$/.test(word)));
+	const operand = (word: string) => {
+		if (operandCount++ === 0 || multiple) return remote(word);
+		// Never let a command-line refspec overwrite branches, tags, or stash.
+		if (word === "tag") return false;
+		return /^\+?[A-Za-z0-9_][A-Za-z0-9_./*-]*(?::(?:refs\/remotes\/[A-Za-z0-9_][A-Za-z0-9_./*-]*)?)?$/.test(
+			word,
+		);
+	};
+	const flags = [
+		"-v",
+		"-q",
+		"-a",
+		"-m",
+		"-t",
+		"-n",
+		"-p",
+		"-k",
+		"-4",
+		"-6",
+		"--unshallow",
+		"--refetch",
+		"--ipv4",
+		"--ipv6",
+		"--recurse-submodules",
+		...[
+			"verbose",
+			"quiet",
+			"all",
+			"append",
+			"atomic",
+			"multiple",
+			"tags",
+			"prefetch",
+			"prune",
+			"dry-run",
+			"porcelain",
+			"write-fetch-head",
+			"keep",
+			"progress",
+			"update-shallow",
+			"auto-maintenance",
+			"auto-gc",
+			"show-forced-updates",
+			"write-commit-graph",
+		].flatMap((flag) => [`--${flag}`, `--no-${flag}`]),
+		"--no-recurse-submodules",
+		"--no-prune-tags",
+		"--no-force",
+		"--no-update-head-ok",
+		"--no-set-upstream",
+	];
+	const normalized = options.flatMap((word) => {
+		if (/^-[vqantpk46]+$/.test(word))
+			return [...word.slice(1)].map((flag) => `-${flag}`);
+		if (/^-j\d+$/.test(word)) return ["-j", word.slice(2)];
+		return [word];
+	});
+	return (
+		hasOnlyInspectionOptions(
+			normalized,
+			flags,
+			{
+				"--depth": /^[1-9]\d*$/,
+				"--deepen": /^\d+$/,
+				"--jobs": /^\d+$/,
+				"-j": /^\d+$/,
+				"--shallow-since": null,
+				"--shallow-exclude": null,
+				"--recurse-submodules": ["yes", "on-demand", "no"],
+			},
+			operand,
+		) &&
+		(separator === -1 || args.slice(separator + 1).every(operand))
+	);
+}
+
 function isReadOnlyGitInspectionCommand(command: string): boolean {
 	const words = literalLintWords(command);
 	if (words?.[0] !== "git") return false;
@@ -2422,7 +2523,7 @@ function isBlockedCommand(command: string, cwd: string): boolean {
 			(words[1] === "-C" &&
 				GIT_DIRECTORY_INSPECTION_COMMANDS.has(subcommand ?? "") &&
 				!isReadOnlyGitDirectoryCommand(command)) ||
-			subcommand === "fetch" ||
+			(subcommand === "fetch" && !isNonDestructiveGitFetchCommand(command)) ||
 			(subcommand === "reflog" &&
 				args.some((word) =>
 					["expire", "delete", "drop", "write"].includes(word),
@@ -2821,6 +2922,7 @@ function isAllowedSimpleCommand(
 			isReadOnlyGitDirectoryCommand(parsed.command) ||
 			isReadOnlyGitMetadataCommand(parsed.command) ||
 			isReadOnlyGitInspectionCommand(parsed.command) ||
+			isNonDestructiveGitFetchCommand(parsed.command) ||
 			isAllowedGitWorkspaceCommand(parsed.command) ||
 			[...rules, ...sessionRules].some((rule) =>
 				commandMatchesRule(parsed.command, rule),
