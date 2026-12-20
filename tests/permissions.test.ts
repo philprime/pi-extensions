@@ -1288,7 +1288,7 @@ test("prompts for additional writes and executions exposed by inspection utiliti
 		"sort --compress-program=sh input.txt",
 		"sort -T . input.txt",
 		"git config --list --edit",
-		"git fetch origin",
+		"git fetch origin --force",
 		"git reflog expire --all",
 		"git branch --list -d topic",
 		"git branch --list -vd topic",
@@ -2758,6 +2758,107 @@ describe("xcrun devicectl list permissions", () => {
 	});
 });
 
+describe("non-destructive Git fetch permissions", () => {
+	for (const command of [
+		"git fetch",
+		"git fetch origin",
+		"git 'fetch' 'origin' 'main'",
+		"git -C 'My Project' fetch origin main",
+		"git fetch --all --prune --tags",
+		"git fetch -pv origin",
+		"git fetch --multiple origin upstream",
+		"git fetch -m origin upstream",
+		"git fetch origin main release",
+		"git fetch origin main:refs/remotes/origin/main",
+		"git fetch origin '+refs/heads/*:refs/remotes/origin/*'",
+		"git fetch https://example.com/repo.git main",
+		"git fetch git@example.com:repo.git main",
+		"git fetch ../repo main",
+		"git fetch --depth 1 --depth=2 --deepen=10 origin",
+		"git fetch --shallow-since=2025-01-01 --shallow-exclude main origin",
+		"git fetch --unshallow --update-shallow origin",
+		"git fetch --dry-run --atomic --no-tags --no-prune origin",
+		"git fetch --recurse-submodules=on-demand --jobs 4 origin",
+		"git fetch --no-recurse-submodules --no-auto-maintenance --no-write-fetch-head origin",
+		"git fetch --prefetch --refetch --show-forced-updates --ipv4 origin",
+		"git fetch -- origin main",
+		"git fetch origin && git status --short",
+	]) {
+		test(`auto-allows ${command}`, async () => {
+			const { result, selectCalls } = await invoke(
+				command,
+				createEmptyProject(),
+			);
+			assert.equal(result, undefined);
+			assert.deepEqual(selectCalls, []);
+		});
+	}
+
+	for (const command of [
+		"git fetch --force origin",
+		"git fetch -pf origin",
+		"git fetch --update-head-ok origin",
+		"git fetch -u origin",
+		"git fetch --prune-tags origin",
+		"git fetch -P origin",
+		"git fetch origin main:main",
+		"git fetch origin main:refs/heads/main",
+		"git fetch --multiple origin --no-multiple main:refs/heads/main",
+		"git fetch -m origin --no-multiple main:refs/tags/local",
+		"git fetch origin +main:refs/heads/main",
+		"git fetch origin main:refs/tags/local",
+		"git fetch origin main:refs/stash",
+		"git fetch origin tag v1",
+		"git fetch --refmap=main:refs/heads/main origin",
+		"git fetch --stdin origin",
+		"git fetch --upload-pack='sh script' origin",
+		"git fetch --upload-pack sh --upload-pack git-upload-pack origin",
+		"git fetch --server-option=unknown origin",
+		"git fetch ext::command",
+		"git fetch custom://example.com/repo",
+		"git -c core.sshCommand=command fetch origin",
+		"git --config-env=core.sshCommand=COMMAND fetch origin",
+		"git fetch --unknown origin",
+		"git fetch --depth origin",
+		"git fetch --jobs=-1 origin",
+		"git fetch --recurse-submodules=unknown origin",
+		"git fetch @args",
+		"git fetch $REMOTE",
+		"git fetch origin $REFSPEC",
+		"git fetch origin refs/heads/*",
+		"git fetch -- origin --force",
+	]) {
+		test(`requires approval even with broad rules: ${command}`, async () => {
+			for (const cwd of [createEmptyProject(), createProject(["git *"])]) {
+				const { result, selectCalls } = await invoke(command, cwd);
+				assert.deepEqual(result, { block: true, reason: "Blocked by user" });
+				assert.equal(selectCalls.length, 1);
+			}
+		});
+	}
+
+	test("prompts only for the destructive stage after fetching", async () => {
+		const { result, selectCalls } = await invoke(
+			"git fetch origin && git fetch --force origin",
+			createEmptyProject(),
+		);
+		assert.deepEqual(result, { block: true, reason: "Blocked by user" });
+		assert.equal(selectCalls.length, 1);
+		assert.match(selectCalls[0].message, /git fetch --force origin/);
+	});
+
+	test("explicit denies override fetch defaults", async () => {
+		const cwd = createEmptyProject();
+		writePiPermissions(cwd, { deny: ["Bash(git fetch *)"] });
+		const { result, selectCalls } = await invoke("git 'fetch' origin", cwd);
+		assert.deepEqual(result, {
+			block: true,
+			reason: 'Bash command matches deny rule "Bash(git fetch *)"',
+		});
+		assert.deepEqual(selectCalls, []);
+	});
+});
+
 describe("xcrun xcresulttool inspection permissions", () => {
 	for (const command of [
 		"xcrun xcresulttool --version",
@@ -2765,6 +2866,9 @@ describe("xcrun xcresulttool inspection permissions", () => {
 		"xcrun xcresulttool get --legacy --path 'My Tests.xcresult' --format json",
 		"xcrun xcresulttool get object --legacy --path=run.xcresult --id '0~abc'",
 		"xcrun xcresulttool get test-results summary --path run.xcresult --compact",
+		"xcrun xcresulttool get test-results summary --path .build/hal/continuity-34E2BB21-5E0F-43E6-A3E4-C8A4831DA9B1/Results.xcresult --format json",
+		"xcrun xcresulttool get test-results summary --path='My Tests.xcresult' --format=json --format 'json'",
+		"xcrun xcresulttool get test-results summary --path run.xcresult --format json | head -20",
 		"xcrun xcresulttool get test-results tests --path run.xcresult",
 		"xcrun xcresulttool get test-results activities --path run.xcresult --test-id 'ExampleTests/testExample()'",
 		"xcrun xcresulttool get test-results insights --path run.xcresult --schema --schema-version=0.5.0",
@@ -2794,6 +2898,11 @@ describe("xcrun xcresulttool inspection permissions", () => {
 		"xcrun xcresulttool metadata addExternalLocation --path run.xcresult --identifier ref --link example",
 		"xcrun xcresulttool get attachments --path run.xcresult",
 		"xcrun xcresulttool get test-results unknown --path run.xcresult",
+		"xcrun xcresulttool get test-results summary --path run.xcresult --format json --format raw",
+		"xcrun xcresulttool get test-results summary --path run.xcresult --format",
+		"xcrun xcresulttool get test-results summary --path run.xcresult --format $FORMAT",
+		"xcrun xcresulttool get test-results summary --path run.xcresult --format @args",
+		"xcrun xcresulttool get test-results summary --path run.xcresult --format json --output-path out.json",
 		"xcrun xcresulttool get log --path run.xcresult --output-path=log.txt",
 		"xcrun xcresulttool get log --path run.xcresult --type console --type=unknown",
 		"xcrun xcresulttool get log --path --compact",
