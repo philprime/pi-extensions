@@ -143,7 +143,7 @@ test("scout starts a fresh child with only inspection tools and returns its brie
 				[
 					toolCall("list", {}),
 					toolCall("search", { query: "const answer" }),
-					toolCall("read", { path: "entry.ts", offset: 2, limit: 1 }),
+					toolCall("read", { path: "src/entry.ts", offset: 2, limit: 1 }),
 				],
 				"toolUse",
 			);
@@ -170,16 +170,41 @@ test("scout starts a fresh child with only inspection tools and returns its brie
 	assert.equal(result?.usage?.totalTokens, 30);
 });
 
+async function inspect(calls: ToolCall[], scope = "src") {
+	const { ask, streamSimple } = setup((_selected, context) =>
+		context.messages.length === 2
+			? response(calls, "toolUse")
+			: response([{ type: "text", text: "Scout finished." }]),
+	);
+	await ask(scope);
+	return streamSimple.mock.calls[1][1].messages.filter(
+		(message) => message.role === "toolResult",
+	);
+}
+
+test("search citations and directory entries can be reused within a nested scope", async () => {
+	await mkdir(join(cwd, "src", "src"));
+	await writeFile(join(cwd, "src", "src", "entry.ts"), "wrong file\n");
+	const [listing, search, read] = await inspect([
+		toolCall("list", { path: "src" }),
+		toolCall("search", { path: "src/entry.ts", query: "const answer" }),
+		toolCall("read", { path: "src/entry.ts" }),
+	]);
+	assert.match(JSON.stringify(listing.content), /src[/\\]entry\.ts/);
+	assert.match(JSON.stringify(search.content), /src[/\\]entry\.ts:2:/);
+	assert.match(JSON.stringify(read.content), /2: export const answer = 42;/);
+});
+
 test("scope escape is blocked for read, search, and list", async () => {
 	const { ask } = setup((_selected, context) => {
 		if (context.messages.length === 2) {
 			return response(
 				[
-					toolCall("read", { path: "../outside.ts" }, "parent"),
-					toolCall("read", { path: "link.ts" }, "symlink"),
+					toolCall("read", { path: "src/../outside.ts" }, "parent"),
+					toolCall("read", { path: "src/link.ts" }, "symlink"),
 					toolCall("read", { path: join(cwd, "outside.ts") }, "absolute"),
-					toolCall("search", { path: "link.ts", query: "private example" }),
-					toolCall("list", { path: ".." }),
+					toolCall("search", { path: "src/link.ts", query: "private example" }),
+					toolCall("list", { path: "src/.." }),
 					toolCall("search", { query: "private example" }, "recursive"),
 				],
 				"toolUse",
@@ -208,22 +233,57 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 		await writeFile(join(cwd, "src", "unreadable.ts"), "not readable\n", {
 			mode: 0o000,
 		});
-		const { ask, streamSimple } = setup((_selected, context) =>
-			context.messages.length === 2
-				? response([toolCall("search", { query: "const answer" })], "toolUse")
-				: response([{ type: "text", text: "Scout finished." }]),
-		);
-
-		await ask();
-		const search = streamSimple.mock.calls[1][1].messages.find(
-			(message) => message.role === "toolResult",
-		);
-		assert.equal(search?.isError, false);
-		const text = JSON.stringify(search?.content);
+		const [search, empty] = await inspect([
+			toolCall("search", { query: "const answer" }),
+			toolCall("search", { query: "missing" }, "empty"),
+		]);
+		const text = JSON.stringify(search.content);
+		assert.equal(search.isError, false, text);
 		assert.match(text, /src[/\\]entry\.ts:2:/);
 		assert.match(text, /search incomplete/i);
+		assert.equal(empty.isError, false);
+		assert.match(JSON.stringify(empty.content), /search incomplete/i);
+		assert.doesNotMatch(JSON.stringify(empty.content), /no matches found/i);
 	},
 );
+
+test("recursive search skips hidden files and treats the query as literal text", async () => {
+	await writeFile(join(cwd, "src", ".env"), "answer.*hidden\n");
+	const [search] = await inspect([toolCall("search", { query: "answer.*" })]);
+	assert.match(JSON.stringify(search.content), /No matches found/);
+});
+
+test("search cannot switch scope when Pi normalizes Unicode spaces", async () => {
+	const scope = "my\u00a0src";
+	await mkdir(join(cwd, scope));
+	await mkdir(join(cwd, "my src"));
+	await writeFile(join(cwd, "my src", "other.ts"), "private example\n");
+	const [search] = await inspect(
+		[toolCall("search", { query: "private" })],
+		scope,
+	);
+	assert.doesNotMatch(JSON.stringify(search.content), /private example/);
+});
+
+test("a broad search preserves bounded, marked results", async () => {
+	const lines = `match ${"x".repeat(260)}\n`.repeat(20);
+	for (let i = 0; i < 30; i++) {
+		await writeFile(join(cwd, "src", `${i}.ts`), lines);
+	}
+	const [search] = await inspect([toolCall("search", { query: "match" })]);
+	assert.equal(search.isError, false);
+	const text = JSON.stringify(search.content);
+	assert.match(text, /\.ts:\d+:\s*match /);
+	assert.match(text, /truncated/i);
+	assert.ok(text.length < 13_000);
+});
+
+test("scout reports provider errors without returning a brief", async () => {
+	const { ask } = setup(() => {
+		throw new Error("Provider rate limit exceeded");
+	});
+	await assert.rejects(async () => ask(), /Provider rate limit exceeded/);
+});
 
 test("scope must resolve to a directory inside the workspace before any model call", async () => {
 	await symlink("..", join(cwd, "escape"));
@@ -253,6 +313,23 @@ test("cancellation reaches the child model and does not return a partial brief",
 	await started;
 	controller.abort();
 	await assert.rejects(async () => pending, /cancelled/i);
+});
+
+test("cancellation does not wait for an unresponsive provider", async () => {
+	const controller = new AbortController();
+	let providerFinished = false;
+	const { ask } = setup(() => {
+		controller.abort();
+		const wait = new Promise<void>((resolve) =>
+			setImmediate(() => {
+				providerFinished = true;
+				resolve();
+			}),
+		);
+		return response([], "aborted", wait);
+	});
+	await assert.rejects(async () => ask("src", controller.signal), /cancelled/i);
+	assert.equal(providerFinished, false);
 });
 
 test("the time limit stops the child model", async () => {
