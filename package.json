@@ -22,6 +22,7 @@
     "check": "npm run lint && npm run typecheck && npm run test && npm run test:skills"
   },
   "peerDependencies": {
+    "@earendil-works/pi-agent-core": "*",
     "@earendil-works/pi-coding-agent": ">=0.80.0",
     "@earendil-works/pi-tui": "*",
     "typebox": "*"
@@ -41,6 +42,7 @@
       "./extensions/footer.ts",
       "./extensions/permissions.ts",
       "./extensions/run.ts",
+      "./extensions/scout.ts",
       "./extensions/tasks.ts",
       "./extensions/web.ts"
     ],
