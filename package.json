@@ -38,6 +38,7 @@
   },
   "pi": {
     "extensions": [
+      "./extensions/ask-user.ts",
       "./extensions/compaction-context.ts",
       "./extensions/footer.ts",
       "./extensions/permissions.ts",

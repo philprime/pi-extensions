@@ -220,12 +220,85 @@ test("wait blocks until completion and reports the exit code without approval", 
 	assert.deepEqual(headless.prompts, []);
 });
 
+test("logs can resume at a cursor without replaying older output", async () => {
+	const pi = extension();
+	await pi.command(
+		`start worker ${script("console.log('first'); const fs = require('node:fs'); setInterval(() => { if (fs.existsSync('release')) { console.log('second'); process.exitCode = 7; process.exit(); } }, 10)")}`,
+	);
+	await until(async () =>
+		(await pi.tool("logs", { name: "worker" })).content[0].text.includes(
+			"first",
+		),
+	);
+	const initial = await pi.tool("logs", { name: "worker", afterCursor: 0 });
+	assert.match(initial.content[0].text, /log cursor: 6/i);
+	const first = initial.structuredContent;
+	assert.ok(first && typeof first === "object" && "cursor" in first);
+	assert.equal(first.cursor, 6);
+	fs.writeFileSync(path.join(pi.ctx.cwd, "release"), "");
+	const done = await pi.tool("wait", { name: "worker" });
+	assert.deepEqual(done.structuredContent, {
+		job: { name: "worker", status: "exited", exitCode: 7, exitSignal: null },
+		timedOut: false,
+	});
+	const next = await pi.tool("logs", {
+		name: "worker",
+		afterCursor: first.cursor,
+	});
+	assert.doesNotMatch(next.content[0].text, /first/);
+	assert.deepEqual(next.structuredContent, {
+		job: { name: "worker", status: "exited", exitCode: 7, exitSignal: null },
+		output: "second\n",
+		cursor: 13,
+		truncated: false,
+	});
+	const empty = await pi.tool("logs", { name: "worker", afterCursor: 13 });
+	assert.match(empty.content[0].text, /no new output/i);
+});
+
+test("logs report when the requested cursor predates retained output", async () => {
+	const pi = extension();
+	await pi.command(
+		`start noisy ${script("process.stdout.write('a'.repeat(70000) + 'end')")}`,
+	);
+	await pi.tool("wait", { name: "noisy" });
+	const result = await pi.tool("logs", { name: "noisy", afterCursor: 0 });
+	const data = result.structuredContent;
+	assert.ok(data && typeof data === "object" && "output" in data);
+	assert.equal(data.truncated, true);
+	assert.equal(data.cursor, 70003);
+	assert.equal(
+		typeof data.output === "string" && data.output.endsWith("end"),
+		true,
+	);
+	assert.match(result.content[0].text, /earlier output.*discarded/i);
+});
+
+test("reports the termination signal separately from the exit code", async () => {
+	const pi = extension();
+	await pi.command("start killed kill -TERM $$");
+	const result = await pi.tool("wait", { name: "killed" });
+	assert.deepEqual(result.structuredContent, {
+		job: {
+			name: "killed",
+			status: "exited",
+			exitCode: null,
+			exitSignal: "SIGTERM",
+		},
+		timedOut: false,
+	});
+});
+
 test("wait times out without stopping the job and can be retried", async () => {
 	const pi = extension();
 	await pi.command(`start web ${idle}`);
 	const result = await pi.tool("wait", { name: "web", timeout: 0.02 });
 	assert.equal(result.isError, undefined);
 	assert.match(result.content[0].text, /timed out/i);
+	assert.deepEqual(result.structuredContent, {
+		job: { name: "web", status: "running", exitCode: null, exitSignal: null },
+		timedOut: true,
+	});
 	assert.match((await pi.tool("list")).content[0].text, /web.*running/);
 	const pending = pi.tool("wait", { name: "web", timeout: 3 });
 	await pi.command("stop web");

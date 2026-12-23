@@ -99,9 +99,13 @@ afterEach(async () => {
 
 function setup(stream: StreamFn) {
 	let tool: ToolDefinition | undefined;
+	let shutdown: (() => void | Promise<void>) | undefined;
 	scoutExtension({
 		registerTool(definition: ToolDefinition) {
 			tool = definition;
+		},
+		on(name: string, handler: () => void | Promise<void>) {
+			if (name === "session_shutdown") shutdown = handler;
 		},
 	} as ExtensionAPI);
 	assert.equal(tool?.name, "scout");
@@ -112,16 +116,27 @@ function setup(stream: StreamFn) {
 		modelRegistry: { streamSimple },
 		getSystemPrompt: () => "Parent system prompt must not be inherited",
 	} as unknown as ExtensionToolContext;
+	const registered = tool;
+	const call = (params: Record<string, unknown>, signal?: AbortSignal) =>
+		registered.execute("scout-1", params, signal, undefined, ctx);
+	const question = "Where is the entry point?";
 	return {
 		streamSimple,
+		call,
 		ask: (scope = "src", signal?: AbortSignal, timeoutSeconds?: number) =>
-			tool?.execute(
-				"scout-1",
-				{ question: "Where is the entry point?", scope, timeoutSeconds },
+			call({ question, scope, timeoutSeconds }, signal),
+		async start(signal?: AbortSignal) {
+			const result = await call(
+				{ action: "start", question, scope: "src" },
 				signal,
-				undefined,
-				ctx,
-			),
+			);
+			const data = result.structuredContent;
+			assert.ok(data && typeof data === "object" && "jobId" in data);
+			assert.equal(typeof data.jobId, "string");
+			assert.equal(data.status, "running");
+			return data.jobId as string;
+		},
+		shutdown: () => shutdown?.(),
 	};
 }
 
@@ -330,6 +345,93 @@ test("cancellation does not wait for an unresponsive provider", async () => {
 	});
 	await assert.rejects(async () => ask("src", controller.signal), /cancelled/i);
 	assert.equal(providerFinished, false);
+});
+
+test("background scouting returns before the brief and reports usage once when collected", async () => {
+	let finish = () => {};
+	const providerWait = new Promise<void>((resolve) => {
+		finish = resolve;
+	});
+	const scout = setup(() =>
+		response(
+			[{ type: "text", text: "Found src/entry.ts:2." }],
+			"stop",
+			providerWait,
+		),
+	);
+	const turn = new AbortController();
+	const jobId = await scout.start(turn.signal);
+	turn.abort();
+	try {
+		const status = await scout.call({ action: "status", jobId });
+		assert.deepEqual(status.structuredContent, { jobId, status: "running" });
+		const waiting = new AbortController();
+		const wait = scout.call({ action: "wait", jobId }, waiting.signal);
+		waiting.abort();
+		await assert.rejects(wait, /cancelled/i);
+	} finally {
+		finish();
+	}
+	const result = await scout.call({ action: "wait", jobId });
+	assert.deepEqual(result.structuredContent, {
+		jobId,
+		status: "completed",
+		brief: "Found src/entry.ts:2.",
+	});
+	assert.equal(result.usage?.totalTokens, 15);
+	const again = await scout.call({ action: "wait", jobId });
+	assert.deepEqual(again.structuredContent, result.structuredContent);
+	assert.equal(again.usage, undefined);
+});
+
+test("cancelling a scout aborts the child and never returns a partial brief", async () => {
+	let running = () => {};
+	const started = new Promise<void>((resolve) => {
+		running = resolve;
+	});
+	let providerSignal: AbortSignal | undefined;
+	const scout = setup((_selected, _context, options) => {
+		const signal = options?.signal;
+		assert.ok(signal);
+		providerSignal = signal;
+		const wait = new Promise<void>((resolve) =>
+			signal.addEventListener("abort", () => resolve(), { once: true }),
+		);
+		running();
+		return response([{ type: "text", text: "partial" }], "aborted", wait);
+	});
+	const jobId = await scout.start();
+	await started;
+	await scout.call({ action: "cancel", jobId });
+	const result = await scout.call({ action: "wait", jobId });
+	assert.deepEqual(result.structuredContent, { jobId, status: "cancelled" });
+	assert.equal(providerSignal?.aborted, true);
+});
+
+test("session shutdown aborts background scouts and invalidates their IDs", async () => {
+	let running = () => {};
+	const started = new Promise<void>((resolve) => {
+		running = resolve;
+	});
+	let providerSignal: AbortSignal | undefined;
+	const scout = setup((_selected, _context, options) => {
+		const signal = options?.signal;
+		assert.ok(signal);
+		providerSignal = signal;
+		const wait = new Promise<void>((resolve) =>
+			signal.addEventListener("abort", () => resolve(), { once: true }),
+		);
+		running();
+		return response([], "aborted", wait);
+	});
+	const jobId = await scout.start();
+	await started;
+	await scout.shutdown();
+	assert.equal(providerSignal?.aborted, true);
+	await assert.rejects(
+		scout.call({ action: "status", jobId }),
+		/unknown scout/i,
+	);
 });
 
 test("the time limit stops the child model", async () => {
