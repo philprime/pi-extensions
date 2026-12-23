@@ -3,10 +3,15 @@ import { constants } from "node:fs";
 import { open, readdir, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { aborted, stripVTControlCharacters } from "node:util";
-import { Agent, type AgentTool } from "@earendil-works/pi-agent-core";
+import {
+	Agent,
+	type AgentTool,
+	type AgentToolResult,
+} from "@earendil-works/pi-agent-core";
 import {
 	createGrepTool,
 	type ExtensionAPI,
+	type ExtensionToolContext,
 	truncateHead,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -226,135 +231,284 @@ function scoutTools(workspace: string, scope: string): AgentTool[] {
 	return [read, list, search];
 }
 
+type ScoutPayload = {
+	brief: string;
+	usage: NonNullable<AgentToolResult["usage"]>;
+};
+
+type ScoutOutcome =
+	| { status: "completed"; payload: ScoutPayload }
+	| { status: "failed"; error: string }
+	| { status: "cancelled" };
+
+type ScoutJob = {
+	controller: AbortController;
+	done: Promise<ScoutOutcome>;
+	outcome?: ScoutOutcome;
+	usageReported: boolean;
+};
+
+function evidence(brief: string) {
+	return `Scout evidence (verify consequential findings):\n${brief}`;
+}
+
+async function runScout(
+	{
+		model,
+		modelRegistry,
+	}: Pick<ExtensionToolContext, "modelRegistry"> & {
+		model: NonNullable<ExtensionToolContext["model"]>;
+	},
+	workspace: string,
+	scope: string,
+	question: string,
+	signal: AbortSignal,
+	checkCancellation: () => void,
+): Promise<ScoutPayload> {
+	checkCancellation();
+	const agent = new Agent({
+		initialState: {
+			model,
+			systemPrompt: SYSTEM_PROMPT,
+			tools: scoutTools(workspace, scope),
+		},
+		sessionId: randomUUID(),
+		streamFn: (selected, context, options) =>
+			modelRegistry.streamSimple(selected, context, {
+				...options,
+				maxRetries: 0,
+			}),
+	});
+	const prompt = `Workspace-relative scope: ${relative(workspace, scope) || "."}\n\nQuestion:\n${question}`;
+	try {
+		await Promise.race([agent.prompt(prompt), aborted(signal, agent)]);
+	} finally {
+		if (signal.aborted) agent.abort();
+		checkCancellation();
+	}
+
+	const messages = agent.state.messages.filter(
+		(message) => message.role === "assistant",
+	);
+	const last = messages.at(-1);
+	const brief = last?.content
+		.flatMap((part) => (part.type === "text" ? [part.text] : []))
+		.join("\n")
+		.trim();
+	if (last?.stopReason === "error" && last.errorMessage)
+		throw new Error(`Scout failed: ${limitedText(last.errorMessage, 4, 1000)}`);
+	if (last?.stopReason !== "stop" || !brief)
+		throw new Error("Scout did not finish with an evidence brief.");
+	const usage = {
+		input: 0,
+		output: 0,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: 0,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	};
+	for (const message of messages) {
+		for (const key of [
+			"input",
+			"output",
+			"cacheRead",
+			"cacheWrite",
+			"totalTokens",
+		] as const)
+			usage[key] += message.usage[key];
+		for (const key of [
+			"input",
+			"output",
+			"cacheRead",
+			"cacheWrite",
+			"total",
+		] as const)
+			usage.cost[key] += message.usage.cost[key];
+	}
+	return { brief: limitedText(brief, 60, 8000), usage };
+}
+
 export default function scoutExtension(pi: ExtensionAPI): void {
+	const jobs = new Map<string, ScoutJob>();
+	pi.on("session_shutdown", async () => {
+		const pending = [...jobs.values()];
+		jobs.clear();
+		for (const job of pending) job.controller.abort();
+		await Promise.all(pending.map((job) => job.done));
+	});
+
 	pi.registerTool({
 		name: "scout",
 		label: "Repository Scout",
 		description:
-			"Send one focused repository question to a fresh read-only child using the current model. Returns a brief with file and line references. The child sees only the question and its scoped inspection tools, not your conversation.",
+			"Send one focused repository question to a fresh read-only child using the current model. Use start to get a job ID immediately, status to check it, wait to collect its cited brief, or cancel to stop it. Omit action to run and wait in one call. Background scouts end when the Pi session shuts down.",
 		promptSnippet:
-			"Delegate a bounded, read-only repository investigation and get back cited evidence.",
+			"Delegate bounded, read-only repository investigations and collect cited evidence.",
 		promptGuidelines: [
-			"Use scout for broad, independent exploration, not simple lookups. Give scout the question and relevant constraints, not your tentative conclusion.",
+			"Use scout for broad, independent exploration, not simple lookups. Give scout the question and relevant constraints, not your tentative conclusion. The child does not inherit your conversation.",
+			"Use scout start when you have independent work to do before you need the brief. Always use wait to collect completed work you started, or cancel work you no longer need. Cancelling a wait leaves the scout running.",
 		],
 		executionMode: "sequential",
 		parameters: Type.Object({
-			question: Type.String({
-				minLength: 1,
-				maxLength: 4000,
-				pattern: "\\S",
-				description:
-					"One question, with only the constraints needed to answer it.",
-			}),
-			scope: Type.String({
-				minLength: 1,
-				pattern: "\\S",
-				description:
-					"Existing directory inside the workspace. Use '.' for the whole workspace.",
-			}),
+			action: Type.Optional(
+				Type.Unsafe<"run" | "start" | "status" | "wait" | "cancel">({
+					type: "string",
+					enum: ["run", "start", "status", "wait", "cancel"],
+				}),
+			),
+			question: Type.Optional(
+				Type.String({
+					minLength: 1,
+					maxLength: 4000,
+					pattern: "\\S",
+					description:
+						"For run or start: one question with only the constraints needed to answer it.",
+				}),
+			),
+			scope: Type.Optional(
+				Type.String({
+					minLength: 1,
+					pattern: "\\S",
+					description:
+						"For run or start: existing directory inside the workspace. Use '.' for the whole workspace.",
+				}),
+			),
 			timeoutSeconds: Type.Optional(
 				Type.Integer({
 					minimum: 1,
 					maximum: 180,
-					description: "Time limit in seconds, default 60.",
+					description: "Time limit for the scout, in seconds. Defaults to 60.",
 				}),
 			),
+			jobId: Type.Optional(
+				Type.String({
+					description:
+						"ID returned by start, required for status, wait, and cancel.",
+				}),
+			),
+		}),
+		outputSchema: Type.Object({
+			status: Type.Unsafe<"running" | ScoutOutcome["status"]>({
+				type: "string",
+				enum: ["running", "completed", "failed", "cancelled"],
+			}),
+			jobId: Type.Optional(Type.String()),
+			brief: Type.Optional(Type.String()),
+			error: Type.Optional(Type.String()),
 		}),
 		async execute(
 			_id,
 			{
+				action = "run",
 				question,
 				scope: requestedScope,
 				timeoutSeconds = DEFAULT_TIMEOUT_SECONDS,
+				jobId,
 			},
 			parentSignal,
 			_onUpdate,
 			ctx,
-		) {
-			const model = ctx.model;
+		): Promise<AgentToolResult> {
+			if (action === "status" || action === "wait" || action === "cancel") {
+				if (!jobId) throw new Error(`Provide a scout job ID for ${action}.`);
+				const job = jobs.get(jobId);
+				if (!job) throw new Error(`Unknown scout job: ${jobId}`);
+				if (action === "cancel" && !job.outcome) {
+					job.controller.abort();
+					await job.done;
+				}
+				let outcome = job.outcome;
+				if (action === "wait") {
+					if (parentSignal) {
+						if (!parentSignal.aborted && !outcome)
+							outcome =
+								(await Promise.race([job.done, aborted(parentSignal, job)])) ??
+								undefined;
+						if (parentSignal.aborted) throw new Error("Scout wait cancelled.");
+					} else {
+						outcome ??= await job.done;
+					}
+				}
+				const status = outcome?.status ?? "running";
+				const summary = `Scout ${jobId}: ${status}.`;
+				if (outcome?.status === "completed" && action === "wait") {
+					const { brief, usage } = outcome.payload;
+					const firstCollection = !job.usageReported;
+					job.usageReported = true;
+					return {
+						...toolText(`${summary}\n${evidence(brief)}`),
+						structuredContent: { jobId, status, brief },
+						...(firstCollection ? { usage } : {}),
+					};
+				}
+				if (outcome?.status === "failed") {
+					return {
+						...toolText(`${summary} ${outcome.error}`),
+						structuredContent: { jobId, status, error: outcome.error },
+						isError: true,
+					};
+				}
+				return { ...toolText(summary), structuredContent: { jobId, status } };
+			}
+			if (!question || !requestedScope)
+				throw new Error("Provide a scout question and scope.");
+			const { model, modelRegistry } = ctx;
 			if (!model) throw new Error("Select a model before using scout.");
 			const timeout = AbortSignal.timeout(timeoutSeconds * 1000);
-			const signal = parentSignal
-				? AbortSignal.any([parentSignal, timeout])
-				: timeout;
-			const checkCancellation = () => {
+			const checkCancellation = (signal: AbortSignal) => {
 				if (!signal.aborted) return;
 				if (signal.reason === timeout.reason)
 					throw new Error(`Scout timed out after ${timeoutSeconds} seconds.`);
 				throw new Error("Scout cancelled.");
 			};
-			checkCancellation();
+			const caller = parentSignal
+				? AbortSignal.any([parentSignal, timeout])
+				: timeout;
+			checkCancellation(caller);
 			const workspace = await realpath(ctx.cwd);
 			const scope = await scopedPath(workspace, requestedScope);
 			if (!(await stat(scope)).isDirectory())
 				throw new Error("Scout scope must be a directory.");
-			checkCancellation();
-
-			const agent = new Agent({
-				initialState: {
-					model,
-					systemPrompt: SYSTEM_PROMPT,
-					tools: scoutTools(workspace, scope),
-				},
-				sessionId: randomUUID(),
-				streamFn: (selected, context, options) =>
-					ctx.modelRegistry.streamSimple(selected, context, {
-						...options,
-						maxRetries: 0,
-					}),
-			});
-			const prompt = `Workspace-relative scope: ${relative(workspace, scope) || "."}\n\nQuestion:\n${question}`;
-			try {
-				await Promise.race([agent.prompt(prompt), aborted(signal, agent)]);
-			} finally {
-				if (signal.aborted) agent.abort();
-				checkCancellation();
-			}
-
-			const messages = agent.state.messages.filter(
-				(message) => message.role === "assistant",
-			);
-			const last = messages.at(-1);
-			const brief = last?.content
-				.flatMap((part) => (part.type === "text" ? [part.text] : []))
-				.join("\n")
-				.trim();
-			if (last?.stopReason === "error" && last.errorMessage)
-				throw new Error(
-					`Scout failed: ${limitedText(last.errorMessage, 4, 1000)}`,
+			checkCancellation(caller);
+			const run = (signal: AbortSignal) =>
+				runScout(
+					{ model, modelRegistry },
+					workspace,
+					scope,
+					question,
+					signal,
+					() => checkCancellation(signal),
 				);
-			if (last?.stopReason !== "stop" || !brief)
-				throw new Error("Scout did not finish with an evidence brief.");
-			const usage = {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			};
-			for (const message of messages) {
-				for (const key of [
-					"input",
-					"output",
-					"cacheRead",
-					"cacheWrite",
-					"totalTokens",
-				] as const)
-					usage[key] += message.usage[key];
-				for (const key of [
-					"input",
-					"output",
-					"cacheRead",
-					"cacheWrite",
-					"total",
-				] as const)
-					usage.cost[key] += message.usage.cost[key];
+			if (action === "start") {
+				const id = randomUUID();
+				const controller = new AbortController();
+				const signal = AbortSignal.any([controller.signal, timeout]);
+				const done = run(signal).then<ScoutOutcome, ScoutOutcome>(
+					(payload) => ({ status: "completed", payload }),
+					(error) =>
+						controller.signal.aborted
+							? { status: "cancelled" }
+							: {
+									status: "failed",
+									error: limitedText(String(error), 4, 1000),
+								},
+				);
+				const job: ScoutJob = { controller, done, usageReported: false };
+				jobs.set(id, job);
+				void done.then((outcome) => {
+					job.outcome = outcome;
+				});
+				return {
+					...toolText(
+						`Started scout ${id}. Use status or wait with this job ID.`,
+					),
+					structuredContent: { jobId: id, status: "running" },
+				};
 			}
+			const { brief, usage } = await run(caller);
 			return {
-				...toolText(
-					`Scout evidence (verify consequential findings):\n${limitedText(brief, 60, 8000)}`,
-				),
+				...toolText(evidence(brief)),
+				structuredContent: { status: "completed", brief },
 				usage,
 			};
 		},

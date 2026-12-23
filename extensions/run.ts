@@ -16,9 +16,31 @@ type Job = {
 	status: Status;
 	child: ChildProcess | null;
 	output: string;
-	exitCode?: number | null;
+	cursor: number;
+	exitCode: number | null;
+	exitSignal: NodeJS.Signals | null;
 };
 type Manager = { jobs: Map<string, Job> };
+const jobSchema = Type.Object({
+	name: Type.String(),
+	status: Type.Unsafe<Status>({
+		type: "string",
+		enum: ["running", "exited", "stopped"],
+	}),
+	exitCode: Type.Union([Type.Integer(), Type.Null()]),
+	exitSignal: Type.Union([Type.String(), Type.Null()]),
+});
+type JobState = Pick<Job, "name" | "status" | "exitCode" | "exitSignal">;
+type ResultData = {
+	job?: JobState;
+	jobs?: JobState[];
+	output?: string;
+	cursor?: number;
+	truncated?: boolean;
+	timedOut?: boolean;
+	error?: string;
+};
+type Result = { text: string; data: ResultData };
 
 function manager(): Manager {
 	const state = globalThis as typeof globalThis & { [KEY]?: Manager };
@@ -30,8 +52,12 @@ function registry(): Map<string, Job> {
 	return manager().jobs;
 }
 
-function append(job: Job, chunk: Buffer): void {
-	job.output = (job.output + chunk.toString("utf8")).slice(-MAX_LOG);
+function append(job: Job, text: string): void {
+	job.cursor += text.length;
+	let output = (job.output + text).slice(-MAX_LOG);
+	const first = output.charCodeAt(0);
+	if (first >= 0xdc00 && first <= 0xdfff) output = output.slice(1);
+	job.output = output;
 }
 
 async function launch(job: Job): Promise<void> {
@@ -41,16 +67,21 @@ async function launch(job: Job): Promise<void> {
 		detached: process.platform !== "win32",
 	});
 	job.child = child;
-	child.stdout?.on("data", (chunk: Buffer) => append(job, chunk));
-	child.stderr?.on("data", (chunk: Buffer) => append(job, chunk));
-	child.on("close", (code) => {
+	child.stdout
+		?.setEncoding("utf8")
+		.on("data", (text: string) => append(job, text));
+	child.stderr
+		?.setEncoding("utf8")
+		.on("data", (text: string) => append(job, text));
+	child.on("close", (code, signal) => {
 		if (job.child === child) {
 			job.child = null;
+			job.exitCode = code;
+			job.exitSignal = signal;
 			if (job.status === "running") {
 				// A shell may exit after launching children that no longer hold its pipes.
 				signalTree(child, "SIGTERM");
 				job.status = "exited";
-				job.exitCode = code;
 			}
 		}
 	});
@@ -105,23 +136,58 @@ export function backgroundJobCommand(
 	return { command, cwd };
 }
 
+function jobState({ name, status, exitCode, exitSignal }: Job): JobState {
+	return { name, status, exitCode, exitSignal };
+}
+
 function status(job: Job): string {
-	return `${job.name}: ${job.status}${job.status === "exited" ? ` (${job.exitCode ?? "signal"})` : ""}`;
+	const outcome = job.exitCode ?? job.exitSignal;
+	return `${job.name}: ${job.status}${outcome === null ? "" : ` (${outcome})`}`;
+}
+
+function logs(job: Job, afterCursor?: number): Result {
+	if (
+		afterCursor !== undefined &&
+		(!Number.isSafeInteger(afterCursor) ||
+			afterCursor < 0 ||
+			afterCursor > job.cursor)
+	)
+		throw new Error(
+			`Use a log cursor returned by ${job.name} from 0 to ${job.cursor}.`,
+		);
+	const firstRetained = job.cursor - job.output.length;
+	const offset = (afterCursor ?? 0) - firstRetained;
+	const truncated = offset < 0;
+	const output = stripVTControlCharacters(
+		job.output.slice(Math.max(0, offset)),
+	);
+	const text =
+		output ||
+		(afterCursor === undefined
+			? `No output from ${job.name}.`
+			: `No new output from ${job.name}.`);
+	return {
+		text:
+			afterCursor === undefined
+				? text
+				: `${text}\n[Log cursor: ${job.cursor}.${truncated ? " Earlier output was discarded." : ""}]`,
+		data: { job: jobState(job), output, cursor: job.cursor, truncated },
+	};
 }
 
 async function wait(
 	job: Job,
 	timeout: number,
 	signal?: AbortSignal,
-): Promise<string> {
+): Promise<boolean> {
 	if (!Number.isFinite(timeout) || timeout <= 0 || timeout > MAX_WAIT_TIMEOUT)
 		throw new Error(
 			`Wait timeout must be greater than 0 and at most ${MAX_WAIT_TIMEOUT} seconds.`,
 		);
 	signal?.throwIfAborted();
 	const child = job.child;
-	if (!child) return status(job);
-	const timedOut = await new Promise<boolean>((resolve, reject) => {
+	if (!child) return false;
+	return new Promise<boolean>((resolve, reject) => {
 		const cleanup = () => {
 			clearTimeout(timer);
 			child.off("close", onClose);
@@ -142,9 +208,6 @@ async function wait(
 		child.once("close", onClose);
 		signal?.addEventListener("abort", onAbort, { once: true });
 	});
-	return timedOut
-		? `Timed out waiting for ${job.name} after ${timeout} seconds. ${status(job)}`
-		: status(job);
 }
 
 async function perform(
@@ -154,10 +217,14 @@ async function perform(
 	cwd?: string,
 	timeout = 30,
 	signal?: AbortSignal,
-): Promise<string> {
+	afterCursor?: number,
+): Promise<Result> {
 	if (action === "list") {
 		const jobs = [...registry().values()];
-		return jobs.length ? jobs.map(status).join("\n") : "No background jobs.";
+		return {
+			text: jobs.length ? jobs.map(status).join("\n") : "No background jobs.",
+			data: { jobs: jobs.map(jobState) },
+		};
 	}
 	if (!name || !/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(name))
 		throw new Error("Provide a job name using letters, numbers, _ or -.");
@@ -173,6 +240,9 @@ async function perform(
 			status: "running",
 			child: null,
 			output: "",
+			cursor: 0,
+			exitCode: null,
+			exitSignal: null,
 		};
 		registry().set(name, job);
 		try {
@@ -181,23 +251,31 @@ async function perform(
 			registry().delete(name);
 			throw error;
 		}
-		return `Started ${name}`;
+		return { text: `Started ${name}`, data: { job: jobState(job) } };
 	}
 	const job = get(name);
-	if (action === "wait") return wait(job, timeout, signal);
-	if (action === "logs")
-		return stripVTControlCharacters(job.output) || `No output from ${name}.`;
+	if (action === "wait") {
+		const timedOut = await wait(job, timeout, signal);
+		return {
+			text: timedOut
+				? `Timed out waiting for ${job.name} after ${timeout} seconds. ${status(job)}`
+				: status(job),
+			data: { job: jobState(job), timedOut },
+		};
+	}
+	if (action === "logs") return logs(job, afterCursor);
 	if (action === "stop") {
 		await terminate(job);
 		job.status = "stopped";
-		return `Stopped ${name}`;
+		return { text: `Stopped ${name}`, data: { job: jobState(job) } };
 	}
 	if (action === "restart") {
 		await terminate(job);
 		job.status = "running";
-		job.exitCode = undefined;
+		job.exitCode = null;
+		job.exitSignal = null;
 		await launch(job);
-		return `Restarted ${name}`;
+		return { text: `Restarted ${name}`, data: { job: jobState(job) } };
 	}
 	throw new Error(`Unknown background action: ${action}`);
 }
@@ -226,7 +304,7 @@ export default function runExtension(pi: ExtensionAPI): void {
 						? Number(command)
 						: undefined,
 				);
-				if (ctx.hasUI) ctx.ui.notify(result, "info");
+				if (ctx.hasUI) ctx.ui.notify(result.text, "info");
 			} catch (error) {
 				if (ctx.hasUI) ctx.ui.notify((error as Error).message, "error");
 			}
@@ -237,12 +315,12 @@ export default function runExtension(pi: ExtensionAPI): void {
 		name: "background",
 		label: "Background Jobs",
 		description:
-			"Start, list, inspect recent logs, wait for completion, restart or stop named background shell jobs. Wait accepts a timeout in seconds (default: 30) and does not stop the job on timeout. Jobs stop when Pi exits. Starting or restarting uses Bash permission rules.",
+			"Start, list, inspect logs, wait for completion, restart or stop named background shell jobs. Logs return a cursor for incremental reads. Wait reports job status, exit code or signal, and whether the wait timed out. Jobs stop when Pi exits. Starting or restarting uses Bash permission rules.",
 		promptSnippet:
 			"Run long-running development commands as managed background jobs with inspectable logs.",
 		promptGuidelines: [
 			"Use background rather than bash for intentionally long-running commands such as development servers and watchers. Do not launch them with shell backgrounding, nohup, or detached processes. Use bash for ordinary commands that finish on their own.",
-			"Give each job a descriptive name. Use background list and logs to check its state and recent output, restart to relaunch it, and stop when it is no longer needed. Use wait with a timeout in seconds to await completion without polling. A timeout or cancellation ends only the wait and leaves the job running. Starting or restarting through this tool uses the same permission rules and approval flow as bash.",
+			"Give each job a descriptive name. Use background list and logs to check its state and recent output, restart to relaunch it, and stop when it is no longer needed. For incremental logs, start with afterCursor: 0, then pass the returned cursor as afterCursor on subsequent calls. Use wait with a timeout in seconds to await completion without polling. A timeout or cancellation ends only the wait and leaves the job running. Starting or restarting through this tool uses the same permission rules and approval flow as bash.",
 		],
 		parameters: Type.Object({
 			action: Type.Unsafe<
@@ -257,6 +335,13 @@ export default function runExtension(pi: ExtensionAPI): void {
 			command: Type.Optional(
 				Type.String({ description: "Shell command for start." }),
 			),
+			afterCursor: Type.Optional(
+				Type.Integer({
+					minimum: 0,
+					description:
+						"For logs: the cursor from the previous logs result. Omit for the retained log tail.",
+				}),
+			),
 			timeout: Type.Optional(
 				Type.Number({
 					description:
@@ -266,35 +351,44 @@ export default function runExtension(pi: ExtensionAPI): void {
 				}),
 			),
 		}),
+		outputSchema: Type.Object({
+			job: Type.Optional(jobSchema),
+			jobs: Type.Optional(Type.Array(jobSchema)),
+			output: Type.Optional(Type.String()),
+			cursor: Type.Optional(Type.Integer()),
+			truncated: Type.Optional(Type.Boolean()),
+			timedOut: Type.Optional(Type.Boolean()),
+			error: Type.Optional(Type.String()),
+		}),
 		async execute(
 			_id,
-			{ action, name, command, timeout },
+			{ action, name, command, timeout, afterCursor },
 			signal,
 			_onUpdate,
 			ctx,
 		) {
 			try {
 				signal?.throwIfAborted();
+				const { text, data } = await perform(
+					action,
+					name,
+					command,
+					ctx.cwd,
+					timeout,
+					signal,
+					afterCursor,
+				);
 				return {
-					content: [
-						{
-							type: "text",
-							text: await perform(
-								action,
-								name,
-								command,
-								ctx.cwd,
-								timeout,
-								signal,
-							),
-						},
-					],
+					content: [{ type: "text", text }],
 					details: {},
+					structuredContent: data,
 				};
 			} catch (error) {
+				const text = (error as Error).message;
 				return {
-					content: [{ type: "text", text: (error as Error).message }],
+					content: [{ type: "text", text }],
 					details: {},
+					structuredContent: { error: text },
 					isError: true,
 				};
 			}
