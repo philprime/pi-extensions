@@ -3,11 +3,12 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import type {
-	ExtensionAPI,
-	ExtensionCommandContext,
-	ExtensionContext,
-	ToolDefinition,
+import {
+	type ExtensionAPI,
+	type ExtensionCommandContext,
+	type ExtensionContext,
+	SessionManager,
+	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, test } from "vitest";
 import permissionsExtension from "../extensions/permissions.ts";
@@ -28,7 +29,12 @@ function project(allow: string[] = [], deny: string[] = []) {
 }
 
 const instances: { shutdown(reason: string): Promise<void> }[] = [];
-function extension(hasUI = true, select = async () => "Yes", cwd = project()) {
+function extension(
+	hasUI = true,
+	select = async () => "Yes",
+	cwd = project(),
+	session = SessionManager.inMemory(cwd),
+) {
 	const commands = new Map<
 		string,
 		(args: string, ctx: ExtensionCommandContext) => Promise<void>
@@ -45,10 +51,16 @@ function extension(hasUI = true, select = async () => "Yes", cwd = project()) {
 	) => Promise<{ block?: boolean; reason?: string } | undefined>;
 	const handlers = new Map<string, Handler[]>();
 	const notifications: string[] = [];
+	const messages: {
+		message: Parameters<ExtensionAPI["sendMessage"]>[0];
+		options: Parameters<ExtensionAPI["sendMessage"]>[1];
+	}[] = [];
+	let live = true;
 	const prompts: Array<{ message: string; options: string[] }> = [];
 	const ctx = {
 		cwd,
 		hasUI,
+		sessionManager: session,
 		ui: {
 			confirm: async () => (await select()) !== "No",
 			notify(message: string) {
@@ -64,6 +76,16 @@ function extension(hasUI = true, select = async () => "Yes", cwd = project()) {
 		},
 	} as unknown as ExtensionCommandContext;
 	const api = {
+		sendMessage(message, options) {
+			assert.ok(live, "must not deliver through a retired extension runtime");
+			messages.push({ message, options });
+			session.appendCustomMessageEntry(
+				message.customType,
+				message.content,
+				message.display ?? true,
+				message.details,
+			);
+		},
 		registerCommand(name, command) {
 			commands.set(name, command.handler);
 		},
@@ -78,8 +100,15 @@ function extension(hasUI = true, select = async () => "Yes", cwd = project()) {
 	} as ExtensionAPI;
 	permissionsExtension(api);
 	runExtension(api);
+	const ready = Promise.all(
+		(handlers.get("session_start") ?? []).map((handler) =>
+			handler({ reason: "startup" }, ctx),
+		),
+	);
 	const instance = {
 		notifications,
+		messages,
+		session,
 		prompts,
 		ctx,
 		guidance() {
@@ -91,6 +120,7 @@ function extension(hasUI = true, select = async () => "Yes", cwd = project()) {
 			};
 		},
 		async command(args: string) {
+			await ready;
 			const handler = commands.get("bg");
 			assert.ok(handler);
 			await handler(args, ctx);
@@ -101,6 +131,7 @@ function extension(hasUI = true, select = async () => "Yes", cwd = project()) {
 			parentToolCallId?: string,
 			signal = new AbortController().signal,
 		) {
+			await ready;
 			const tool = tools.get("background");
 			assert.ok(tool);
 			for (const handler of handlers.get("tool_call") ?? []) {
@@ -133,6 +164,8 @@ function extension(hasUI = true, select = async () => "Yes", cwd = project()) {
 			return { ...result, content: [content] };
 		},
 		async shutdown(reason: string) {
+			await ready;
+			live = false;
 			for (const handler of handlers.get("session_shutdown") ?? [])
 				await handler({ reason }, ctx);
 		},
@@ -668,6 +701,176 @@ test("stop terminates subprocesses as well as their shell", async () => {
 	} finally {
 		killIfPresent(pid);
 	}
+});
+
+test("completion notifies the owning session without waiting or starting a model turn", async () => {
+	const pi = extension();
+	await pi.tool("start", {
+		name: "finished",
+		command: `${script("console.log('private output'); process.exitCode = 7")} secret-argument`,
+	});
+	await until(async () => pi.messages.length === 1);
+	const sent = pi.messages[0];
+	assert.equal(sent.message.customType, "background-job-completed");
+	assert.equal(sent.message.display, true);
+	assert.match(String(sent.message.content), /finished.*7/);
+	assert.match(String(sent.message.content), /\/bg logs finished/);
+	assert.doesNotMatch(
+		String(sent.message.content),
+		/private output|secret-argument/,
+	);
+	assert.deepEqual(sent.message.details, {
+		job: { name: "finished", status: "exited", exitCode: 7, exitSignal: null },
+		cursor: 15,
+	});
+	assert.deepEqual(sent.options, { triggerTurn: false });
+	assert.equal(
+		pi.session.getBranch().filter((entry) => entry.type === "custom_message")
+			.length,
+		1,
+	);
+	await pi.tool("wait", { name: "finished" });
+	await pi.tool("logs", { name: "finished" });
+	assert.equal(pi.messages.length, 1);
+});
+
+test("completion messages work without interactive UI", async () => {
+	const pi = extension(false);
+	await pi.command("start headless printf done");
+	await until(async () => pi.messages.length === 1);
+	assert.deepEqual(pi.notifications, []);
+	assert.deepEqual(pi.messages[0].options, { triggerTurn: false });
+	assert.match(String(pi.messages[0].message.content), /headless/);
+});
+
+test("completion notifications preserve termination signals", async () => {
+	const pi = extension();
+	await pi.command("start signalled kill -TERM $$");
+	await until(async () => pi.messages.length === 1);
+	assert.deepEqual(pi.messages[0].message.details, {
+		job: {
+			name: "signalled",
+			status: "exited",
+			exitCode: null,
+			exitSignal: "SIGTERM",
+		},
+		cursor: 0,
+	});
+	assert.match(String(pi.messages[0].message.content), /SIGTERM/);
+});
+
+test("concurrent background jobs each publish one completion", async () => {
+	const pi = extension();
+	await pi.command("start first printf first");
+	await pi.command("start second exit 9");
+	await until(async () => pi.messages.length === 2);
+	assert.deepEqual(
+		pi.messages
+			.map(
+				({ message }) =>
+					(message.details as { job: { name: string } }).job.name,
+			)
+			.sort(),
+		["first", "second"],
+	);
+	await pi.tool("wait", { name: "first" });
+	await pi.tool("wait", { name: "second" });
+	assert.equal(pi.messages.length, 2);
+});
+
+test("session replacement defers completion until the owning session resumes", async () => {
+	const first = extension();
+	await first.command(
+		`start deferred ${script("const fs = require('node:fs'); setInterval(() => { if (fs.existsSync('release')) process.exit(4); }, 10)")}`,
+	);
+	await first.shutdown("new");
+	const other = extension();
+	fs.writeFileSync(path.join(first.ctx.cwd, "release"), "");
+	await until(async () =>
+		/deferred.*exited/.test((await other.tool("list")).content[0].text),
+	);
+	assert.deepEqual(first.messages, []);
+	assert.deepEqual(other.messages, []);
+	const resumed = extension(
+		true,
+		async () => "Yes",
+		first.ctx.cwd,
+		first.session,
+	);
+	await resumed.tool("list");
+	assert.equal(resumed.messages.length, 1);
+	assert.match(String(resumed.messages[0].message.content), /deferred.*4/);
+	assert.deepEqual(first.messages, []);
+	assert.deepEqual(other.messages, []);
+});
+
+test("reload transfers notification delivery without replaying completed messages", async () => {
+	const first = extension();
+	await first.command(
+		`start reloadable ${script("const fs = require('node:fs'); setInterval(() => { if (fs.existsSync('release')) process.exit(0); }, 10)")}`,
+	);
+	await first.shutdown("reload");
+	const second = extension(
+		true,
+		async () => "Yes",
+		first.ctx.cwd,
+		first.session,
+	);
+	fs.writeFileSync(path.join(first.ctx.cwd, "release"), "");
+	await until(async () => second.messages.length === 1);
+	assert.deepEqual(first.messages, []);
+	await second.shutdown("reload");
+	const third = extension(
+		true,
+		async () => "Yes",
+		first.ctx.cwd,
+		first.session,
+	);
+	await third.tool("list");
+	assert.deepEqual(third.messages, []);
+});
+
+test("explicit stop restart and quit do not emit completion messages for terminated runs", async () => {
+	const pi = extension();
+	await pi.command(`start controlled ${idle}`);
+	await until(async () =>
+		(await pi.tool("logs", { name: "controlled" })).content[0].text.includes(
+			"ready",
+		),
+	);
+	await pi.command("restart controlled");
+	assert.deepEqual(pi.messages, []);
+	await pi.command("stop controlled");
+	assert.deepEqual(pi.messages, []);
+	await pi.command(`start quitting ${idle}`);
+	await pi.shutdown("quit");
+	assert.deepEqual(pi.messages, []);
+});
+
+test("each natural completion of a restarted job is reported", async () => {
+	const pi = extension();
+	await pi.command("start repeatable printf done");
+	await until(async () => pi.messages.length === 1);
+	await pi.command("restart repeatable");
+	await until(async () => pi.messages.length === 2);
+	assert.deepEqual(
+		pi.messages.map(
+			({ message }) => (message.details as { cursor: number }).cursor,
+		),
+		[4, 8],
+	);
+});
+
+test("failed process launches do not leave completion notifications", async () => {
+	const pi = extension();
+	pi.ctx.cwd = path.join(pi.ctx.cwd, "missing");
+	const result = await pi.tool("start", {
+		name: "missing",
+		command: "echo output",
+	});
+	assert.equal(result.isError, true);
+	assert.match((await pi.tool("list")).content[0].text, /No background jobs/);
+	assert.deepEqual(pi.messages, []);
 });
 
 test("descendants do not outlive a command whose parent exits", async () => {
