@@ -40,6 +40,7 @@
     "extensions": [
       "./extensions/ask-user.ts",
       "./extensions/compaction-context.ts",
+      "./extensions/cycle.ts",
       "./extensions/footer.ts",
       "./extensions/fix.ts",
       "./extensions/harness.ts",
