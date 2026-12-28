@@ -9,6 +9,11 @@ const MAX_WAIT_TIMEOUT = 2_147_483.647;
 const KEY = Symbol.for("@philprime/pi-extensions/background-jobs");
 
 type Status = "running" | "exited" | "stopped";
+type Completion = { job: JobState; cursor: number };
+type NotificationOwner = {
+	session: string;
+	send?: (completion: Completion) => void;
+};
 type Job = {
 	name: string;
 	command: string;
@@ -19,6 +24,7 @@ type Job = {
 	cursor: number;
 	exitCode: number | null;
 	exitSignal: NodeJS.Signals | null;
+	notifications?: { owner: NotificationOwner; pending: Completion[] };
 };
 type Manager = { jobs: Map<string, Job> };
 const jobSchema = Type.Object({
@@ -82,6 +88,11 @@ async function launch(job: Job): Promise<void> {
 				// A shell may exit after launching children that no longer hold its pipes.
 				signalTree(child, "SIGTERM");
 				job.status = "exited";
+				job.notifications?.pending.push({
+					job: jobState(job),
+					cursor: job.cursor,
+				});
+				publishCompletions(job);
 			}
 		}
 	});
@@ -94,6 +105,16 @@ async function launch(job: Job): Promise<void> {
 		job.child = null;
 		job.status = "exited";
 		throw error;
+	}
+}
+
+function publishCompletions(job: Job): void {
+	const notifications = job.notifications;
+	const send = notifications?.owner.send;
+	if (!notifications || !send) return;
+	while (notifications.pending.length) {
+		send(notifications.pending[0]);
+		notifications.pending.shift();
 	}
 }
 
@@ -140,7 +161,7 @@ function jobState({ name, status, exitCode, exitSignal }: Job): JobState {
 	return { name, status, exitCode, exitSignal };
 }
 
-function status(job: Job): string {
+function status(job: JobState): string {
 	const outcome = job.exitCode ?? job.exitSignal;
 	return `${job.name}: ${job.status}${outcome === null ? "" : ` (${outcome})`}`;
 }
@@ -211,6 +232,7 @@ async function wait(
 }
 
 async function perform(
+	owner: NotificationOwner | undefined,
 	action: string,
 	name?: string,
 	command?: string,
@@ -233,6 +255,7 @@ async function perform(
 			throw new Error("Usage: /bg start <name> <command>");
 		if (registry().has(name))
 			throw new Error(`Background job already exists: ${name}`);
+		if (!owner) throw new Error("Background jobs require an active session.");
 		const job: Job = {
 			name,
 			command,
@@ -243,6 +266,7 @@ async function perform(
 			cursor: 0,
 			exitCode: null,
 			exitSignal: null,
+			notifications: { owner, pending: [] },
 		};
 		registry().set(name, job);
 		try {
@@ -270,6 +294,8 @@ async function perform(
 		return { text: `Stopped ${name}`, data: { job: jobState(job) } };
 	}
 	if (action === "restart") {
+		if (!owner) throw new Error("Background jobs require an active session.");
+		job.notifications ??= { owner, pending: [] };
 		await terminate(job);
 		job.status = "running";
 		job.exitCode = null;
@@ -281,7 +307,34 @@ async function perform(
 }
 
 export default function runExtension(pi: ExtensionAPI): void {
+	let owner: NotificationOwner | undefined;
+	pi.on("session_start", (_event, ctx) => {
+		owner = {
+			session:
+				ctx.sessionManager.getSessionFile() ??
+				ctx.sessionManager.getSessionId(),
+			send(completion) {
+				pi.sendMessage(
+					{
+						customType: "background-job-completed",
+						content: `Background job ${status(completion.job)}.\nLogs: /bg logs ${completion.job.name} (final cursor ${completion.cursor}).`,
+						display: true,
+						details: completion,
+					},
+					{ triggerTurn: false },
+				);
+			},
+		};
+		for (const job of registry().values()) {
+			if (job.notifications?.owner.session !== owner.session) continue;
+			job.notifications.owner = owner;
+			publishCompletions(job);
+		}
+	});
 	pi.on("session_shutdown", async (event) => {
+		// Jobs survive runtime replacement, but session-bound APIs do not.
+		if (owner) owner.send = undefined;
+		owner = undefined;
 		if (event.reason !== "quit") return;
 		const jobs = [...registry().values()];
 		await Promise.all(jobs.map(terminate));
@@ -296,6 +349,7 @@ export default function runExtension(pi: ExtensionAPI): void {
 				args.trim().match(/^(\S+)(?:\s+(\S+))?(?:\s+([\s\S]+))?$/) ?? [];
 			try {
 				const result = await perform(
+					owner,
 					action,
 					name,
 					command,
@@ -315,7 +369,7 @@ export default function runExtension(pi: ExtensionAPI): void {
 		name: "background",
 		label: "Background Jobs",
 		description:
-			"Start, list, inspect logs, wait for completion, restart or stop named background shell jobs. Logs return a cursor for incremental reads. Wait reports job status, exit code or signal, and whether the wait timed out. Jobs stop when Pi exits. Starting or restarting uses Bash permission rules.",
+			"Start, list, inspect logs, wait for completion, restart or stop named background shell jobs. Logs return a cursor for incremental reads. Wait reports job status, exit code or signal, and whether the wait timed out. Completions notify the starting session without triggering a model turn. Jobs stop when Pi exits. Starting or restarting uses Bash permission rules.",
 		promptSnippet:
 			"Run long-running development commands as managed background jobs with inspectable logs.",
 		promptGuidelines: [
@@ -370,6 +424,7 @@ export default function runExtension(pi: ExtensionAPI): void {
 			try {
 				signal?.throwIfAborted();
 				const { text, data } = await perform(
+					owner,
 					action,
 					name,
 					command,
