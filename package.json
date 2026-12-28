@@ -41,6 +41,7 @@
       "./extensions/ask-user.ts",
       "./extensions/compaction-context.ts",
       "./extensions/footer.ts",
+      "./extensions/fix.ts",
       "./extensions/permissions.ts",
       "./extensions/run.ts",
       "./extensions/review.ts",
