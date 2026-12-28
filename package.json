@@ -29,10 +29,10 @@
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.12",
-    "@earendil-works/pi-coding-agent": "1.11.0",
-    "@earendil-works/pi-tui": "1.11.0",
+    "@earendil-works/pi-coding-agent": "1.12.0",
+    "@earendil-works/pi-tui": "1.12.0",
     "@types/node": "26.6.12",
-    "typebox": "1.4.12",
+    "typebox": "1.4.13",
     "typescript": "7.1.2",
     "vitest": "5.1.2"
   },
@@ -43,6 +43,7 @@
       "./extensions/cycle.ts",
       "./extensions/footer.ts",
       "./extensions/fix.ts",
+      "./extensions/harness.ts",
       "./extensions/permissions.ts",
       "./extensions/run.ts",
       "./extensions/review.ts",
