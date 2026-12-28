@@ -44,6 +44,7 @@
       "./extensions/harness.ts",
       "./extensions/permissions.ts",
       "./extensions/run.ts",
+      "./extensions/review.ts",
       "./extensions/scout.ts",
       "./extensions/sleep.ts",
       "./extensions/tasks.ts",
