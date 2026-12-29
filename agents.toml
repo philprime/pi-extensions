@@ -1,9 +1,0 @@
-version = 1
-agents = ["cursor", "codex"]
-
-[trust]
-github_orgs = ["philprime", "getsentry"]
-
-[[skills]]
-name = "dotagents"
-source = "getsentry/dotagents"

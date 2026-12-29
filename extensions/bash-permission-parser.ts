@@ -8,7 +8,7 @@ import type {
 } from "./bash-permission-check.ts";
 
 const PR_FEEDBACK_SCRIPT = fileURLToPath(
-	new URL("../skills/iterate-pr/scripts/fetch-pr-feedback.sh", import.meta.url),
+	new URL("../skills/fix-pr/scripts/fetch-pr-feedback.sh", import.meta.url),
 );
 
 const RESEARCH_CLI_ALLOW_RULES = [

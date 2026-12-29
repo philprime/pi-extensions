@@ -4,7 +4,6 @@
 
 ```bash
 npm install
-npx @sentry/dotagents install
 pre-commit install
 ```
 
@@ -38,7 +37,6 @@ Treat “allow <command> in a safe way” as a request to update the default Bas
 
 ## Generated and Local Files
 
-- `agents.toml` is the source of truth for agent dependencies.
 - Do not edit or commit `agents.lock` or `.agents/` generated content.
 - Do not commit local files under `docs/superpowers/`.
 - Do not add agent or tool attribution to commits or project files.

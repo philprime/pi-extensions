@@ -45,7 +45,7 @@ Uppercase arguments are placeholders. Substitute inspected branch names, remotes
 
 - Preserve uncommitted work. Do not stash, discard, or stage unrelated changes automatically. Before cross-worktree operations, inspect `git worktree list` and ensure affected owners are clean and idle.
 - Inspection, help, and version commands are read-only. Navigation is not: even `--print-path` can check out an unoccupied branch. Branches held elsewhere remain in their owning worktrees.
-- Create branches or stacks only for requested work. Use the `create-branch` skill's naming conventions. A request to inspect or describe a PR does not authorize stack creation.
+- Create branches or stacks only for requested work. Follow the repository's branch naming conventions. A request to inspect or describe a PR does not authorize stack creation.
 - Use the `commit` skill only when commits are authorized. Stage specific files. Avoid `add -A`, `-u`, and `-m` shortcuts unless their staging and commit effects are intended.
 - Confirm history rewrites, publishing, restructuring, merging, and unstacking unless already authorized. A PR request authorizes its necessary branch, intended commit, push, and draft creation, not unrelated layers or force pushes.
 - `push`, `submit`, and `sync` operate across the active stack. Inspect every affected layer and `git remote -v` before publishing. Ask when the requested scope or destination is ambiguous. Rewriting published history needs explicit authorization. `push` uses per-branch force-with-lease checks, and `sync` force-pushes after rebasing. Never bypass a rejected lease.
@@ -80,7 +80,7 @@ For linking alone, prefer verified existing PR URLs. Branch arguments to `link` 
 
 ### Address Feedback or Restack
 
-Read the affected PR's description and review discussion. Use `gh-kit` for review comments or CI logs and `iterate-pr` for an explicitly requested feedback and CI loop. Check out that layer, implement and verify the requested fix, and commit when authorized. Then cascade-rebase descendants before publishing. Use `rebase --no-trunk` when only inter-layer updates are needed. `--upstack` limits rebasing from the current layer toward the top, and `--downstack` limits it from trunk through the current layer.
+Read the affected PR's description and review discussion. Use `gh-kit` for review comments or CI logs and `fix-pr` to address feedback or CI failures on the affected PR. Check out that layer, implement and verify the requested fix, and commit when authorized. Then cascade-rebase descendants before publishing. Use `rebase --no-trunk` when only inter-layer updates are needed. `--upstack` limits rebasing from the current layer toward the top, and `--downstack` limits it from trunk through the current layer.
 
 On a rebase conflict, resolve and stage only the intended files in the reported worktree, then run:
 

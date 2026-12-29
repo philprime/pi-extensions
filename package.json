@@ -18,7 +18,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:skills": "bash skills/iterate-pr/tests/iterate-pr.test.sh",
+    "test:skills": "bash skills/fix-pr/tests/fix-pr.test.sh",
     "check": "npm run lint && npm run typecheck && npm run test && npm run test:skills"
   },
   "peerDependencies": {

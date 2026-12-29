@@ -34,7 +34,7 @@ repos:
         name: Validate skills
         description: "Validate canonical skills against the Agent Skills spec"
         language: system
-        files: ^skills/[^/]+/SKILL\.md$
+        files: ^(\.pi/)?skills/[^/]+/SKILL\.md$
         entry: >-
           bash -c 'for skill_file do uvx --from
           "git+https://github.com/agentskills/agentskills.git#subdirectory=skills-ref"

@@ -4743,10 +4743,7 @@ describe("safe signing, documentation, GitHub kit, and OpenSSL inspection", () =
 
 describe("bundled PR feedback permissions", () => {
 	const fetch = fileURLToPath(
-		new URL(
-			"../skills/iterate-pr/scripts/fetch-pr-feedback.sh",
-			import.meta.url,
-		),
+		new URL("../skills/fix-pr/scripts/fetch-pr-feedback.sh", import.meta.url),
 	);
 	const quotedFetch = JSON.stringify(fetch);
 	const reply = JSON.stringify(

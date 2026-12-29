@@ -198,7 +198,11 @@ test("fixer uses fresh role context and permission-gated file tools plus an exac
 				"verify",
 				"write",
 			]);
-			assert.match(JSON.stringify(context.messages[1]), /Iterate PR/);
+			assert.match(
+				JSON.stringify(context.messages[1]),
+				/Restore compatibility/,
+			);
+			assert.doesNotMatch(JSON.stringify(context.messages[1]), /Iterate PR/);
 			assert.match(
 				JSON.stringify(context.messages[1]),
 				/Preserve the public interface/,
