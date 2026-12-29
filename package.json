@@ -49,6 +49,7 @@
       "./extensions/review.ts",
       "./extensions/scout.ts",
       "./extensions/sleep.ts",
+      "./extensions/system-prompt.ts",
       "./extensions/tasks.ts",
       "./extensions/web.ts"
     ],
