@@ -5,7 +5,7 @@ description: Manages dependent branches and stacked pull requests with GitHub's 
 
 # GitHub Stack
 
-Use `github/gh-stack`, the GitHub CLI extension. Requires authenticated `gh`. If unavailable, offer `gh extension install github/gh-stack` without installing automatically. Consult `gh stack SUBCOMMAND --help` for unfamiliar flags and installed-version behavior. Canonical documentation: <https://gh.io/stacks>.
+Use `github/gh-stack` with authenticated `gh`. Check `gh stack --version` and `gh stack SUBCOMMAND --help` before relying on version-specific behavior. This guide covers [v0.3.0](https://github.com/github/gh-stack/releases/tag/v0.3.0). If the extension is missing or older, mention `gh extension install github/gh-stack` or `gh extension upgrade stack` as appropriate without running it automatically. Canonical documentation: <https://gh.io/stacks>.
 
 A stack runs **bottom to top**, away from trunk:
 
@@ -13,7 +13,7 @@ A stack runs **bottom to top**, away from trunk:
 main <- auth <- api <- ui
 ```
 
-Here `auth` is bottom and `ui` is top. Each PR targets its immediate parent. Inspect layer diffs against that parent, not always against `main`.
+Here `auth` is bottom and `ui` is top. New PRs target their immediate parents. Inspect each layer against its actual PR base, which may change after a parent merges.
 
 ## 1. Inspect and Choose the Operation
 
@@ -72,7 +72,7 @@ git log PARENT..BRANCH --oneline
 git diff PARENT...BRANCH
 ```
 
-Run required checks before the authorized publication. Prefer `submit --auto`: it skips the editor and creates drafts with generated titles. Interactive `submit` defaults new PRs to ready for review. `--open` marks both new and existing PRs ready, not merely the current layer.
+Run required checks before the authorized publication. Prefer `submit --auto` when the whole stack is in scope: it skips the editor and creates drafts with generated titles. The interactive editor can exclude new PRs and edit their titles, bodies, and draft state. Excluding a PR does not exclude its branch from the push. In the editor, new PRs default to ready for review. `--open` marks both new and existing PRs ready, not merely the current layer.
 
 Use the `pr-writer` skill for layer-specific titles and bodies. After submission, inspect generated metadata and correct it as authorized. Pass multiline Markdown through a body file.
 
@@ -90,12 +90,14 @@ gh stack rebase --continue
 
 If abandoning the operation is authorized, use `gh stack rebase --abort` to restore the original branches. Do not reset branches or delete recovery journals.
 
-If **sync** conflicts during rebasing, it restores the original branch state. Run `gh stack rebase` to resolve conflicts rather than assuming a paused sync operation exists. Stop on local/remote divergence or an unexpected retargeted base instead of selecting a source of truth or accepting dropped old-base commits automatically. `sync --prune` deletes local branches for merged PRs.
+When a PR merges, v0.3.0 uses the commit GitHub merged as the rebase boundary instead of a stale local tip. If GitHub retargets the stack after its base branch is deleted, `rebase` and `sync` follow the new base. Verify the retargeting before proceeding. If the old base did not merge, inspect the commits that would be dropped and get explicit authorization before using `--accept-base-change`. If an imported stack cannot determine its old parent boundary, stop rather than guessing a cutoff or resetting a branch.
+
+Use `rebase` to inspect a local restack before publishing. Use `sync` only when remote reconciliation and pushing are both authorized. It can import branches for PRs added on GitHub without prompting and link existing PRs, but never opens PRs. Stop on divergence rather than choosing a source of truth. If `sync` conflicts during rebasing, it restores the original branch state. Run `gh stack rebase` to resolve conflicts instead of trying to continue `sync`. `sync --prune` deletes local branches for merged PRs.
 
 ### Restructure, Merge, or Unstack
 
 - `gh stack modify` requires an interactive terminal and authorized restructuring. Recover with `modify --continue` or `modify --abort`. Inspect the result before an authorized `submit` updates GitHub.
-- `gh stack merge` merges all layers through the selected PR atomically, or queues them if trunk uses a merge queue. Verify included PRs, checks, target, and merge method first. Non-interactive execution can merge the whole stack without prompting. Inspect mergeability with `gh pr view` and `gh pr checks`, never by invoking merge.
+- `gh stack merge` merges all layers through the selected PR atomically, or queues them if trunk uses a merge queue. Verify included PRs, checks, and target first, and specify the authorized merge method explicitly. Non-interactive execution can merge the whole stack without prompting and reuse the last merge method. Inspect mergeability with `gh pr view` and `gh pr checks`, never by invoking merge.
 - Bare numbers passed to `checkout` or `merge` prefer stack IDs over PR numbers. Use a verified PR URL for checkout. Resolve merge targets explicitly before executing.
 - `gh stack unstack` removes local tracking and unstacks on GitHub. `--local` removes only local tracking. GitHub can retain merged or queued members. Neither operation is routine cleanup.
 
@@ -107,6 +109,6 @@ After mutations, inspect `git status --short` and `gh stack view --json`. After 
 gh pr view PR_URL --json url,baseRefName,headRefName,title,isDraft
 ```
 
-Confirm that each PR targets its immediate parent and has the intended draft state. For checks, use `gh pr checks PR_URL`. Run the repository's required checks after code changes.
+Confirm that each PR targets the expected base after any merges or retargeting and has the intended draft state. For checks, use `gh pr checks PR_URL`. Run the repository's required checks after code changes.
 
 Report affected layers, local versus published changes, verification results, and remaining conflicts or gates. Do not report synchronization or passing checks without fresh evidence.
