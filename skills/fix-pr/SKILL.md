@@ -1,15 +1,25 @@
 ---
 name: fix-pr
-description: Implement authorized PR feedback or current-head CI repairs without performing an independent review. Reuses the iterate-pr workflow and a fresh permission-gated fixer.
+description: Use when asked to "fix the PR", address its review feedback, or repair current-head CI failures. Make local fixes with a permission-gated fixer without performing an independent review.
 ---
 
 # Fix PR
 
-A review request does not authorize implementation. Start only when the user requests fixes or grants a bounded repair loop.
+A review request does not authorize implementation. Fix the current PR once and report the result. Do not start a push-and-poll loop.
 
-1. Follow `iterate-pr` to identify the PR, read its description and all relevant feedback/replies, and inspect current checks. Preserve that workflow's prioritization and escalation rules. Use its existing fetch/log/reply wrappers rather than adding a second GitHub integration.
-2. Pin independent findings and any supplied CI evidence to the current local and remote head. Do not repair a failure from a superseded revision. Stop for a dirty checkout or competing fixer rather than overwriting work or removing its lock.
-3. Invoke `fix_pr` with the original request, a completed revision-pinned review, current-head CI evidence when available, and the exact authorized verification command. For CI-only repairs, use an empty findings array with the current base/head. The fresh child can inspect/edit files and request that exact verification through the parent's permission gate. It has no general shell or MCP tool. Verification runs project code and is not sandboxed.
-4. Evaluate the fixed/declined/blocked outcomes. Validate findings instead of blindly applying them. Low-priority requests, ambiguous feedback, repeated failures, and infrastructure problems retain the `iterate-pr` escalation rules. Verification status comes from actual tool results and becomes invalid after further edits.
-5. The fixer leaves changes local. Commit/push only when separately authorized. GitHub replies and thread resolution retain the explicit confirmations required by `iterate-pr`. Do not change draft status, approve, or merge as a repair side effect.
-6. A new committed revision needs a fresh independent review. Uncommitted fixes are not the old reviewed revision, and a fixer's self-assessment does not replace review.
+1. Identify the PR and confirm the local checkout matches its GitHub head. Read the PR description, reviews, discussion, and full thread replies before acting. From the target checkout, invoke the bundled read-only script directly by its absolute path as `<skill>/scripts/fetch-pr-feedback.sh --pr NUMBER`, then inspect `gh pr checks NUMBER --json name,bucket,state,description,workflow,link`. Pending checks can exit with status 8. Interpret the JSON instead of treating that as a command error.
+2. Prioritize substantiated high- and medium-priority feedback, including bot findings. Consider later replies and distinguish the PR author's requests from context. Do not redo a fix because its thread is still open. Ask before addressing low-priority suggestions. If feedback needs a fix, do not diagnose CI failures on the revision that the fix will replace. Otherwise, check that each failing run matches the PR head and read the actionable job logs with `gh kit workflows logs --job JOB_ID`.
+3. Give `fix_pr` the original request, a completed revision-pinned review payload containing the existing actionable findings, any current-head CI evidence, and the exact authorized verification command. For CI-only repairs, pass an empty findings array with the current base and head. Do not start an independent review just to populate the payload. Stop for stale evidence, a dirty checkout, or a competing fixer. The child can inspect and edit files and request the exact verification command through the parent's permission gate. It has no general shell or MCP access. Verification runs project code and is not sandboxed.
+4. Report fixed, declined, or blocked outcomes and actual verification results. Escalate ambiguous feedback, repeated failures, and infrastructure problems. A new committed revision requires a fresh review if independent review is requested. Uncommitted fixes are not the old reviewed revision.
+5. The fixer leaves changes local. Commit or push only when separately authorized. Do not change draft status, approve, or merge.
+
+## GitHub replies and thread resolution
+
+Get explicit confirmation immediately before posting replies or resolving threads. Reply only when useful. Resolve only threads the user explicitly asked to resolve. Batch authorized operations in one invocation of the bundled script. Use verified `PRRT_...` thread IDs and put each reply in a file. Never run reply wrappers concurrently.
+
+```bash
+<skill>/scripts/reply-to-feedback.sh --reply THREAD_ID BODY_FILE
+<skill>/scripts/reply-to-feedback.sh --resolve THREAD_ID
+```
+
+Substitute the absolute skill directory for `<skill>`. If a wrapper fails, inspect stderr and stop rather than falling back to unrestricted GitHub API calls.

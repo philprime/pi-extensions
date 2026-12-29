@@ -317,4 +317,4 @@ if grep -q 'addPullRequestReviewThreadReply' "$GH_CALL_LOG"; then
   exit 1
 fi
 
-printf 'iterate-pr shell tests passed\n'
+printf 'fix-pr shell tests passed\n'

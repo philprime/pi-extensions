@@ -32,7 +32,7 @@ export default function fixExtension(pi: ExtensionAPI): void {
 		description:
 			"Repair explicitly authorized, current-head review findings in a fresh child using permission-gated file tools and an exact verification command. Requires a clean checkout and an exclusive fixer lock. Does not commit, push, publish feedback, or independently review.",
 		promptGuidelines: [
-			"Use only after an explicit request to implement fixes. Read PR feedback and current-head CI evidence using iterate-pr first. Review findings do not themselves authorize changes. The verification command executes project code, not a sandbox.",
+			"Use only after an explicit request to implement fixes. Use fix-pr to gather PR feedback and current-head CI evidence first when working on a GitHub PR. Review findings do not themselves authorize changes. The verification command executes project code, not a sandbox.",
 		],
 		executionMode: "sequential",
 		parameters: FixParameters,

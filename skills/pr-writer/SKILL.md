@@ -11,7 +11,7 @@ Prepare wording that matches the changes under review. Use authenticated `gh` fo
 
 1. Identify the requested action:
    - **Draft wording:** Inspect the relevant changes and return the proposed text. Do not create a branch, commit, push, or update GitHub.
-   - **Open a PR:** Follow the Git and authorization rules in `SYSTEM.md`. If the request requires a feature branch, use `create-branch`. Inspect the remote and uncommitted changes before committing or pushing the intended work. A request to open a PR does not authorize updating one already open.
+   - **Open a PR:** Inspect the remote and uncommitted changes before committing or pushing the intended work. Follow the repository's naming conventions if the request requires a feature branch. A request to open a PR does not authorize updating one already open.
    - **Update a PR:** Edit only the requested fields. A PR text update does not authorize local commits or pushes.
 
 2. Inspect branch and PR state:

@@ -16,7 +16,7 @@ git branch --show-current
 git status --short
 ```
 
-2. For a commit request, stay on the current branch, including `main` or `master`. If an explicitly requested PR needs a feature branch, create it using `create-branch` before starting the commit workflow.
+2. For a commit request, stay on the current branch, including `main` or `master`.
 3. Inspect the diff and recent commit messages. Stage only the intended changes, leaving unrelated staged or unstaged work untouched.
 4. Inspect the staged diff. Choose the commit type and scope from that diff. If it contains unrelated staged work, do not include or unstage it without authorization.
 5. Commit only if there are intended staged changes. Report the resulting commit.
