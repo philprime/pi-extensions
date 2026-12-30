@@ -1,12 +1,21 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+	createBashToolDefinition,
+	type ExtensionAPI,
+} from "@earendil-works/pi-coding-agent";
 import {
 	type BashPermissionResult,
 	checkBashPermissions,
 } from "./bash-permission-check.ts";
 import { DEFAULT_ALLOW_RULES, globMatches } from "./bash-permission-parser.ts";
+import {
+	createSandboxBashOperations,
+	projectSandboxEnabled,
+	sandboxCheckout,
+	sandboxFilePath,
+} from "./project-sandbox.ts";
 import { backgroundJobCommand } from "./run.ts";
 
 function readJsonFile(filePath: string): unknown {
@@ -194,7 +203,32 @@ function approvalMessage(
 		.join("\n");
 }
 
+const sandboxFileTools = new Set(["read", "write", "edit"]);
+const sandboxControlTools = new Set([
+	"codemode",
+	"background",
+	"bash",
+	"tasks",
+	"ask_user",
+	"sleep",
+]);
+
 export default function permissionsExtension(pi: ExtensionAPI) {
+	const sandbox = projectSandboxEnabled();
+	if (sandbox) {
+		const operations = createSandboxBashOperations();
+		pi.registerTool({
+			...createBashToolDefinition(process.cwd(), {
+				operations,
+				exposeSessionEnvironment: false,
+			}),
+			promptGuidelines: [
+				"Bash and background jobs run offline in the current Git checkout. Use read, edit and write for source files. Use `printenv PI_SANDBOX_SCRATCH` to find the writable directory for build outputs.",
+				"Run read-only Git inspection as one Git command, then filter the result with Code Mode if needed. Publishing and other operations that require host access must be done by the user outside the sandbox.",
+			],
+		});
+		pi.on("user_bash", () => ({ operations }));
+	}
 	let approvalQueue = Promise.resolve();
 	let sessionApprovals = new Map<string, Set<string>>();
 	let mcpSessionApprovals = new Map<string, Set<string>>();
@@ -208,6 +242,25 @@ export default function permissionsExtension(pi: ExtensionAPI) {
 	pi.on("session_shutdown", resetSessionApprovals);
 
 	pi.on("tool_call", async (event, ctx) => {
+		if (sandbox) {
+			if (sandboxFileTools.has(event.toolName)) {
+				try {
+					const input = event.input as { path?: unknown };
+					input.path = sandboxFilePath(
+						ctx.cwd,
+						input.path,
+						event.toolName === "write",
+					);
+				} catch (error) {
+					return { block: true, reason: (error as Error).message };
+				}
+			} else if (!sandboxControlTools.has(event.toolName)) {
+				return {
+					block: true,
+					reason: `Tool ${event.toolName} is not available in project sandbox mode (MCP and other unconfined tools are disabled).`,
+				};
+			}
+		}
 		if (
 			event.toolName.startsWith("mcp__") ||
 			MCP_RESOURCE_TOOLS.has(event.toolName)
@@ -325,14 +378,25 @@ export default function permissionsExtension(pi: ExtensionAPI) {
 		};
 		if (event.toolName === "background") {
 			if (input.action === "restart") {
-				const job = backgroundJobCommand(String(input.name ?? ""));
-				cwd = job.cwd;
-				input = { command: job.command };
+				try {
+					const job = backgroundJobCommand(String(input.name ?? ""), ctx.cwd);
+					cwd = job.cwd;
+					input = { command: job.command };
+				} catch (error) {
+					return { block: true, reason: (error as Error).message };
+				}
 			} else if (input.action !== "start") {
 				return undefined;
 			}
 		}
 
+		if (sandbox) {
+			try {
+				sandboxCheckout(cwd);
+			} catch (error) {
+				return { block: true, reason: (error as Error).message };
+			}
+		}
 		const approvals = sessionApprovals;
 		let sessionRules = approvals.get(cwd);
 		if (!sessionRules) {
@@ -358,6 +422,7 @@ export default function permissionsExtension(pi: ExtensionAPI) {
 					block: true,
 					reason: "Session changed during permission approval",
 				};
+			if (sandbox) return { block: true, reason };
 			if (!ctx.hasUI)
 				return { block: true, reason: `${reason}. No UI is available.` };
 			ctx.ui.notify(reason, "error");
@@ -397,8 +462,12 @@ export default function permissionsExtension(pi: ExtensionAPI) {
 			};
 		}
 
-		if (checked.commands.every((candidate) => candidate.allowed))
-			return undefined;
+		const allowSandboxedSimpleCommand =
+			sandbox && checked.commands.length === 1;
+		const allowed = (candidate: BashPermissionResult["commands"][number]) =>
+			candidate.allowed ||
+			(allowSandboxedSimpleCommand && candidate.sessionApprovable);
+		if (checked.commands.every(allowed)) return undefined;
 
 		if (!ctx.hasUI) {
 			return {
@@ -433,10 +502,11 @@ export default function permissionsExtension(pi: ExtensionAPI) {
 					};
 				}
 				const stage = current.commands[0];
-				if (stage.allowed) continue;
+				if (allowed(stage)) continue;
 				// Save only executable commands whose syntax and output paths passed validation.
-				const amendable = stage.parsedCommand !== undefined;
-				const { sessionApprovable, defaultRule } = stage;
+				const amendable = !sandbox && stage.parsedCommand !== undefined;
+				const sessionApprovable = !sandbox && stage.sessionApprovable;
+				const { defaultRule } = stage;
 				const sessionChoice = "Allow for this session";
 				const saveChoice = `Yes, and don’t ask again for: ${defaultRule}`;
 				const choice = await ctx.ui.select(

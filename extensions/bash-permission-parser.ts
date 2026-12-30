@@ -2746,6 +2746,14 @@ function literalInspectionWords(command: string): string[] | undefined {
 	);
 }
 
+export function literalSimpleCommandWords(
+	command: string,
+): string[] | undefined {
+	if (command.length > 8192 || /[^\S \t]/.test(command)) return undefined;
+	if (splitShellCommands(command)?.length !== 1) return undefined;
+	return literalLintWords(command);
+}
+
 function isReadOnlyProcessOrManualCommand(command: string): boolean {
 	const words = literalInspectionWords(command);
 	if (!words) return false;

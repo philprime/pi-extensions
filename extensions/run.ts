@@ -3,6 +3,11 @@ import process from "node:process";
 import { stripVTControlCharacters } from "node:util";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import {
+	projectSandboxEnabled,
+	sandboxCheckout,
+	sandboxLaunch,
+} from "./project-sandbox.ts";
 
 const MAX_LOG = 64 * 1024;
 const MAX_WAIT_TIMEOUT = 2_147_483.647;
@@ -18,6 +23,7 @@ type Job = {
 	name: string;
 	command: string;
 	cwd: string;
+	projectRoot?: string;
 	status: Status;
 	child: ChildProcess | null;
 	output: string;
@@ -67,8 +73,18 @@ function append(job: Job, text: string): void {
 }
 
 async function launch(job: Job): Promise<void> {
-	const child = spawn(process.env.SHELL ?? "/bin/sh", ["-lc", job.command], {
-		cwd: job.cwd,
+	const spec =
+		job.projectRoot !== undefined
+			? sandboxLaunch(job.command, job.cwd, job.projectRoot)
+			: {
+					file: process.env.SHELL ?? "/bin/sh",
+					args: ["-lc", job.command],
+					cwd: job.cwd,
+					env: undefined,
+				};
+	const child = spawn(spec.file, spec.args, {
+		cwd: spec.cwd,
+		env: spec.env,
 		stdio: ["ignore", "pipe", "pipe"],
 		detached: process.platform !== "win32",
 	});
@@ -144,16 +160,24 @@ async function terminate(job: Job): Promise<void> {
 	}
 }
 
-function get(name: string): Job {
-	const job = registry().get(name);
+function jobKey(name: string, root: string | undefined): string {
+	return root === undefined ? name : JSON.stringify([root, name]);
+}
+
+function get(name: string, root: string | undefined): Job {
+	const job = registry().get(jobKey(name, root));
 	if (!job) throw new Error(`Unknown background job: ${name}`);
 	return job;
 }
 
 export function backgroundJobCommand(
 	name: string,
+	sessionCwd: string,
 ): Pick<Job, "command" | "cwd"> {
-	const { command, cwd } = get(name);
+	const { command, cwd } = get(
+		name,
+		projectSandboxEnabled() ? sandboxCheckout(sessionCwd) : undefined,
+	);
 	return { command, cwd };
 }
 
@@ -241,8 +265,11 @@ async function perform(
 	signal?: AbortSignal,
 	afterCursor?: number,
 ): Promise<Result> {
+	const root = projectSandboxEnabled() ? sandboxCheckout(cwd ?? "") : undefined;
 	if (action === "list") {
-		const jobs = [...registry().values()];
+		const jobs = [...registry().values()].filter(
+			(job) => job.projectRoot === root,
+		);
 		return {
 			text: jobs.length ? jobs.map(status).join("\n") : "No background jobs.",
 			data: { jobs: jobs.map(jobState) },
@@ -253,13 +280,15 @@ async function perform(
 	if (action === "start") {
 		if (!command?.trim() || !cwd)
 			throw new Error("Usage: /bg start <name> <command>");
-		if (registry().has(name))
+		const key = jobKey(name, root);
+		if (registry().has(key))
 			throw new Error(`Background job already exists: ${name}`);
 		if (!owner) throw new Error("Background jobs require an active session.");
 		const job: Job = {
 			name,
 			command,
 			cwd,
+			projectRoot: root,
 			status: "running",
 			child: null,
 			output: "",
@@ -268,16 +297,16 @@ async function perform(
 			exitSignal: null,
 			notifications: { owner, pending: [] },
 		};
-		registry().set(name, job);
+		registry().set(key, job);
 		try {
 			await launch(job);
 		} catch (error) {
-			registry().delete(name);
+			registry().delete(key);
 			throw error;
 		}
 		return { text: `Started ${name}`, data: { job: jobState(job) } };
 	}
-	const job = get(name);
+	const job = get(name, root);
 	if (action === "wait") {
 		const timedOut = await wait(job, timeout, signal);
 		return {
@@ -300,7 +329,12 @@ async function perform(
 		job.status = "running";
 		job.exitCode = null;
 		job.exitSignal = null;
-		await launch(job);
+		try {
+			await launch(job);
+		} catch (error) {
+			job.status = "exited";
+			throw error;
+		}
 		return { text: `Restarted ${name}`, data: { job: jobState(job) } };
 	}
 	throw new Error(`Unknown background action: ${action}`);
@@ -325,8 +359,20 @@ export default function runExtension(pi: ExtensionAPI): void {
 				);
 			},
 		};
+		let root: string | undefined;
+		if (projectSandboxEnabled()) {
+			try {
+				root = sandboxCheckout(ctx.cwd);
+			} catch {
+				return;
+			}
+		}
 		for (const job of registry().values()) {
-			if (job.notifications?.owner.session !== owner.session) continue;
+			if (
+				job.projectRoot !== root ||
+				job.notifications?.owner.session !== owner.session
+			)
+				continue;
 			job.notifications.owner = owner;
 			publishCompletions(job);
 		}
