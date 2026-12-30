@@ -8,7 +8,11 @@ import {
 	createLocalBashOperations,
 	getAgentDir,
 } from "@earendil-works/pi-coding-agent";
-import { gitInspection, gitInspectionPaths } from "./project-sandbox-git.ts";
+import {
+	gitInspection,
+	gitInspectionPaths,
+	resolveGitCheckout,
+} from "./project-sandbox-git.ts";
 
 const seatbelt = "/usr/bin/sandbox-exec";
 const systemPath = "/usr/bin:/bin:/usr/sbin:/sbin";
@@ -16,7 +20,7 @@ const stateKey = Symbol.for("@philprime/pi-extensions/project-sandbox-scratch");
 const protectedName = /^(\.git|\.pi|\.env(?:\..*)?|\.npmrc|\.netrc)$/i;
 
 export function projectSandboxEnabled(): boolean {
-	return process.env.PI_PROJECT_SANDBOX === "1";
+	return process.platform === "darwin";
 }
 
 function within(root: string, candidate: string): boolean {
@@ -24,6 +28,10 @@ function within(root: string, candidate: string): boolean {
 }
 
 export function sandboxCheckout(cwd: string): string {
+	return validatedCheckout(cwd).root;
+}
+
+function validatedCheckout(cwd: string) {
 	if (process.platform !== "darwin")
 		throw new Error("Project sandbox requires macOS Seatbelt.");
 	try {
@@ -34,26 +42,13 @@ export function sandboxCheckout(cwd: string): string {
 		);
 	}
 	try {
-		const root = fs.realpathSync(
-			execFileSync(projectGit(), ["rev-parse", "--show-toplevel"], {
-				cwd,
-				encoding: "utf8",
-				env: {
-					PATH: systemPath,
-					GIT_CONFIG_GLOBAL: "/dev/null",
-					GIT_CONFIG_NOSYSTEM: "1",
-				},
-				stdio: ["ignore", "pipe", "ignore"],
-				timeout: 2_000,
-			}).replace(/\n$/, ""),
-		);
+		const checkout = resolveGitCheckout(projectGit(), cwd);
 		if (
-			root === "/" ||
-			within(root, fs.realpathSync(os.homedir())) ||
-			!within(root, fs.realpathSync(cwd))
+			checkout.root === "/" ||
+			within(checkout.root, fs.realpathSync(os.homedir()))
 		)
 			throw new Error("Refusing an overly broad checkout");
-		return root;
+		return checkout;
 	} catch {
 		throw new Error(
 			"Project sandbox requires a Git checkout beneath a dedicated project directory.",
@@ -152,7 +147,8 @@ export function sandboxLaunch(
 	cwd: string,
 	expectedRoot?: string,
 ) {
-	const root = sandboxCheckout(cwd);
+	const checkout = validatedCheckout(cwd);
+	const { root } = checkout;
 	if (expectedRoot !== undefined && root !== expectedRoot)
 		throw new Error(
 			"Project sandbox checkout changed since the background job was created.",
@@ -160,17 +156,15 @@ export function sandboxLaunch(
 	const scratch = scratchFor(root);
 	const inspection = gitInspection(command, cwd);
 	const git = projectGit();
-	if (
-		inspection &&
-		inspection.cwd !== cwd &&
-		sandboxCheckout(inspection.cwd) !== root
-	)
+	const gitCheckout =
+		inspection && inspection.cwd !== cwd
+			? validatedCheckout(inspection.cwd)
+			: checkout;
+	if (gitCheckout.root !== root)
 		throw new Error(
 			"Project sandbox Git inspection is limited to the current checkout.",
 		);
-	const metadata = inspection
-		? gitInspectionPaths(git, inspection.cwd, root)
-		: undefined;
+	const metadata = inspection ? gitInspectionPaths(gitCheckout) : undefined;
 	const rg = path.join(getAgentDir(), "bin", "rg");
 	const rgBinary = executablePath(rg);
 	const nodeBin = path.dirname(fs.realpathSync(process.execPath));
@@ -191,7 +185,17 @@ export function sandboxLaunch(
 		"/usr/sbin",
 		"/Library/Developer",
 		"/Library/Apple/System/Library",
-		"/opt/homebrew",
+		// Include keg targets as well as the prefix's runtime entry points.
+		...[
+			"Cellar",
+			"Frameworks",
+			"bin",
+			"include",
+			"lib",
+			"opt",
+			"sbin",
+			"share",
+		].map((directory) => path.join("/opt/homebrew", directory)),
 		"/usr/local/bin",
 		"/usr/local/lib",
 		path.resolve(nodeBin, "../lib/node_modules/npm"),
@@ -241,7 +245,15 @@ export function sandboxLaunch(
 			"-p",
 			profile,
 			...(inspection
-				? [git, ...inspection.args]
+				? [
+						git,
+						// With explicit repository paths, failed discovery cannot fall
+						// back to a standalone filesystem diff.
+						...(inspection.diff
+							? [`--git-dir=${gitCheckout.directory}`, `--work-tree=${root}`]
+							: []),
+						...inspection.args,
+					]
 				: ["/bin/bash", "--noprofile", "--norc", "-c", command]),
 		],
 		cwd: fs.realpathSync(inspection?.cwd ?? cwd),

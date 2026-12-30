@@ -127,22 +127,41 @@ export function gitInspection(command: string, cwd: string) {
 	if (!allowed) return;
 	const args = words.slice(index);
 	const history = action === "log" || action === "show";
+	const diff = action === "diff";
+	let operandsOnly = false;
 	for (let i = 0; i < args.length; i++) {
 		const arg = args[i];
-		if (arg === "--") break;
-		if (!arg.startsWith("-") || allowed.includes(arg)) continue;
+		if (!operandsOnly && arg === "--") {
+			if (!diff) break;
+			operandsOnly = true;
+			continue;
+		}
+		if (operandsOnly || !arg.startsWith("-")) {
+			// Git can infer --no-index from filesystem operands even after --.
+			if (
+				diff &&
+				(!arg ||
+					arg === "-" ||
+					path.isAbsolute(arg) ||
+					arg.split("/").includes(".."))
+			)
+				return;
+			continue;
+		}
+		if (allowed.includes(arg)) continue;
 		if (arg === "-n" && history && /^\d+$/.test(args[i + 1] ?? "")) {
 			i++;
 			continue;
 		}
 		if (history && /^(?:-n?|--max-count=)\d+$|^--(?:format|pretty)=/.test(arg))
 			continue;
-		if (action === "diff" && /^-U\d+$/.test(arg)) continue;
+		if (diff && /^-U\d+$/.test(arg)) continue;
 		if (action === "rev-parse" && /^--short=\d+$/.test(arg)) continue;
 		return;
 	}
 	return {
 		cwd: directory,
+		diff,
 		args: [
 			"--no-pager",
 			"-c",
@@ -150,20 +169,36 @@ export function gitInspection(command: string, cwd: string) {
 			"-c",
 			"core.hooksPath=/dev/null",
 			action,
-			...(history || action === "diff"
-				? ["--no-ext-diff", "--no-textconv"]
-				: []),
+			...(history || diff ? ["--no-ext-diff", "--no-textconv"] : []),
 			...args,
 		],
 	};
 }
 
-export function gitInspectionPaths(git: string, cwd: string, root: string) {
+function checkoutMarker(cwd: string) {
+	let root = fs.realpathSync(cwd);
+	while (true) {
+		try {
+			const marker = fs.lstatSync(path.join(root, ".git"));
+			return { root, marker };
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		}
+		const parent = path.dirname(root);
+		if (parent === root) throw new Error("Missing checkout .git marker.");
+		root = parent;
+	}
+}
+
+export function resolveGitCheckout(git: string, cwd: string) {
+	// Start from the checkout layout; core.worktree is not a permission boundary.
+	const { root, marker } = checkoutMarker(cwd);
 	const output = execFileSync(
 		git,
 		[
 			"rev-parse",
 			"--path-format=absolute",
+			"--show-toplevel",
 			"--absolute-git-dir",
 			"--git-common-dir",
 		],
@@ -181,26 +216,43 @@ export function gitInspectionPaths(git: string, cwd: string, root: string) {
 	)
 		.replace(/\n$/, "")
 		.split("\n");
-	if (output.length !== 2)
+	if (output.length !== 3 || !output.every((entry) => path.isAbsolute(entry)))
 		throw new Error(
 			"Project sandbox could not resolve the checkout's Git metadata.",
 		);
-	const [directory, common] = output.map((entry) => fs.realpathSync(entry));
+	const [reported, directory, common] = output.map((entry) =>
+		fs.realpathSync(entry),
+	);
+	if (reported !== root)
+		throw new Error("Git worktree root does not match layout.");
 	const dotGit = path.join(root, ".git");
-	const relative = path.relative(path.join(common, "worktrees"), directory);
+	const normal =
+		marker.isDirectory() && directory === dotGit && common === dotGit;
+	const backlink = path.join(directory, "gitdir");
 	const linked =
+		marker.isFile() &&
 		path.basename(common) === ".git" &&
-		relative.length > 0 &&
-		!relative.startsWith("..") &&
-		!relative.includes(path.sep) &&
-		fs.lstatSync(dotGit).isFile() &&
+		path.dirname(directory) === path.join(common, "worktrees") &&
+		fs.lstatSync(backlink).isFile() &&
 		fs.realpathSync(
-			fs.readFileSync(path.join(directory, "gitdir"), "utf8").trimEnd(),
+			path.resolve(
+				directory,
+				fs.readFileSync(backlink, "utf8").replace(/\r?\n$/, ""),
+			),
 		) === dotGit;
-	if (!(directory === dotGit && common === dotGit) && !linked)
+	if (!normal && !linked)
 		throw new Error(
 			"Project sandbox supports only normal Git checkouts and standard linked worktrees.",
 		);
+	return { root, directory, common };
+}
+
+export function gitInspectionPaths({
+	root,
+	directory,
+	common,
+}: ReturnType<typeof resolveGitCheckout>) {
+	const dotGit = path.join(root, ".git");
 	return {
 		files: [
 			dotGit,

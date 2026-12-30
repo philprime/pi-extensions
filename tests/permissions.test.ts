@@ -6,6 +6,9 @@ import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import permissionsExtension from "../extensions/permissions.ts";
+import { projectSandboxEnabled } from "../extensions/project-sandbox.ts";
+
+vi.mock("../extensions/project-sandbox.ts", { spy: true });
 
 type ToolCallHandler = (
 	event: {
@@ -118,7 +121,12 @@ async function invokeTool(
 	return { result, selectCalls, editorCalls, notifications };
 }
 
+beforeEach(() => {
+	// Exercise the approval flow used on platforms without Seatbelt.
+	vi.mocked(projectSandboxEnabled).mockReturnValue(false);
+});
 afterEach(() => {
+	vi.mocked(projectSandboxEnabled).mockReset();
 	for (const directory of temporaryDirectories.splice(0)) {
 		fs.rmSync(directory, { recursive: true, force: true });
 	}
@@ -2258,6 +2266,7 @@ test("permission checks finish for long literal words ending in shell expansions
 			"--eval",
 			`
 				import permissionsExtension from ${JSON.stringify(new URL("../extensions/permissions.ts", import.meta.url).href)};
+				Object.defineProperty(process, "platform", { value: "linux" });
 				let handler;
 				permissionsExtension({ on(name, callback) {
 					if (name === "tool_call") handler = callback;
@@ -2343,6 +2352,7 @@ test("a stuck Bash permission check reports an error and requires one-time appro
 			"--eval",
 			`
 				import permissionsExtension from ${JSON.stringify(new URL("../extensions/permissions.ts", import.meta.url).href)};
+				Object.defineProperty(process, "platform", { value: "linux" });
 				let handler;
 				permissionsExtension({ on(name, callback) {
 					if (name === "tool_call") handler = callback;

@@ -13,9 +13,12 @@ import {
 	SessionManager,
 	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { afterEach, describe, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import permissionsExtension from "../extensions/permissions.ts";
+import { projectSandboxEnabled } from "../extensions/project-sandbox.ts";
 import runExtension from "../extensions/run.ts";
+
+vi.mock("../extensions/project-sandbox.ts", { spy: true });
 
 const temporaryDirectories: string[] = [];
 function project(allow: string[] = [], deny: string[] = []) {
@@ -196,11 +199,72 @@ function extension(
 	return instance;
 }
 
-afterEach(async () => {
-	for (const instance of instances.splice(0)) await instance.shutdown("quit");
-	for (const directory of temporaryDirectories.splice(0))
-		fs.rmSync(directory, { recursive: true, force: true });
+beforeEach(() => {
+	// Exercise the approval-based background runner on every test host.
+	vi.mocked(projectSandboxEnabled).mockReturnValue(false);
 });
+
+function useNativePolicy() {
+	vi.mocked(projectSandboxEnabled).mockReset();
+}
+
+afterEach(async () => {
+	try {
+		for (const instance of instances.splice(0)) await instance.shutdown("quit");
+		for (const directory of temporaryDirectories.splice(0))
+			fs.rmSync(directory, { recursive: true, force: true });
+	} finally {
+		vi.unstubAllEnvs();
+	}
+});
+
+test.skipIf(process.platform !== "darwin").each([undefined, "0"])(
+	"macOS sandbox fails closed without a Git checkout (former setting: %s)",
+	async (formerSetting) => {
+		useNativePolicy();
+		vi.stubEnv("PI_PROJECT_SANDBOX", formerSetting);
+		const pi = extension(false, undefined, project(["Bash(*)"]));
+		const results = [
+			await pi.invoke("bash", { command: "echo must-not-run" }),
+			await pi.tool("start", {
+				name: "default-no-checkout",
+				command: "echo must-not-run",
+			}),
+		];
+		for (const result of results) {
+			assert.equal(result.isError, true);
+			assert.match(
+				result.content[0].text,
+				/requires (?:a Git checkout|macOS Seatbelt)/,
+			);
+			assert.doesNotMatch(result.content[0].text, /must-not-run/);
+		}
+	},
+);
+
+test.runIf(process.platform === "linux")(
+	"Linux uses the existing approval gate without requiring Seatbelt or a Git checkout",
+	async () => {
+		useNativePolicy();
+		const pi = extension(false, undefined, project([], ["Bash(echo denied)"]));
+		const denied = await pi.tool("start", {
+			name: "denied-linux",
+			command: "echo denied",
+		});
+		assert.equal(denied.isError, true);
+		assert.match(denied.content[0].text, /deny rule/);
+		const allowed = await pi.tool("start", {
+			name: "allowed-linux",
+			command: "echo ready",
+		});
+		assert.notEqual(allowed.isError, true, allowed.content[0].text);
+		assert.match(
+			(await pi.tool("wait", { name: "allowed-linux" })).content[0].text,
+			/exited \(0\)/,
+		);
+		assert.deepEqual(pi.prompts, []);
+	},
+);
 
 async function until(check: () => Promise<boolean>, timeout = 3000) {
 	const end = Date.now() + timeout;
@@ -214,6 +278,8 @@ async function until(check: () => Promise<boolean>, timeout = 3000) {
 describe.skipIf(process.platform !== "darwin")(
 	"in-place project sandbox",
 	() => {
+		beforeEach(useNativePolicy);
+
 		function checkout() {
 			const root = project([], ["Bash(node forbidden.cjs)"]);
 			execFileSync("/usr/bin/git", ["init", "--quiet", root]);
@@ -299,10 +365,7 @@ net.createConnection(1, '127.0.0.1').on('error', error => {
 			return { ...fixture, tracked };
 		}
 
-		afterEach(() => vi.unstubAllEnvs());
-
-		test("Git inspection works directly and through Code Mode without refreshing the index", async () => {
-			vi.stubEnv("PI_PROJECT_SANDBOX", "1");
+		test("Git inspection works by default directly and through Code Mode without refreshing the index", async () => {
 			const { root, cwd, tracked } = committedCheckout();
 			const index = path.join(root, ".git", "index");
 			const before = fs.readFileSync(index);
@@ -337,8 +400,7 @@ net.createConnection(1, '127.0.0.1').on('error', error => {
 		});
 
 		test("linked worktree inspection borrows only its own Git metadata without giving scripts access", async () => {
-			vi.stubEnv("PI_PROJECT_SANDBOX", "1");
-			const { root } = committedCheckout();
+			const { root, tracked } = committedCheckout();
 			const linked = path.join(project(), "linked");
 			git(root, "worktree", "add", "--detach", linked);
 			const cwd = path.join(linked, "packages", "fixture");
@@ -353,6 +415,12 @@ net.createConnection(1, '127.0.0.1').on('error', error => {
 			);
 			assert.notEqual(result.isError, true, result.content[0].text);
 			assert.match(result.content[0].text, /fixture commit/);
+			fs.writeFileSync(path.join(cwd, tracked), "linked fixture change\n");
+			const diff = await pi.invoke("bash", {
+				command: `git diff -- '${tracked}'`,
+			});
+			assert.notEqual(diff.isError, true, diff.content[0].text);
+			assert.match(diff.content[0].text, /linked fixture change/);
 			await assert.rejects(
 				pi.invoke("bash", { command: `git -C '${root}' log -1 --oneline` }),
 				/current checkout/,
@@ -365,7 +433,6 @@ net.createConnection(1, '127.0.0.1').on('error', error => {
 		});
 
 		test("the Git metadata grant does not run diff helpers or apply to writes and compound shells", async () => {
-			vi.stubEnv("PI_PROJECT_SANDBOX", "1");
 			const { root, cwd, tracked } = committedCheckout();
 			const helper = path.join(cwd, "diff-helper");
 			fs.writeFileSync(helper, "#!/bin/sh\necho fixture-driver-ran\n", {
@@ -419,7 +486,6 @@ net.createConnection(1, '127.0.0.1').on('error', error => {
 				skip(true, "ripgrep is not installed");
 				return;
 			}
-			vi.stubEnv("PI_PROJECT_SANDBOX", "1");
 			const { cwd, outside } = checkout();
 			const pi = extension(false, undefined, cwd);
 			const found = await pi.invoke(
@@ -454,7 +520,6 @@ net.createConnection(1, '127.0.0.1').on('error', error => {
 					skip(true, `${runner} is not installed`);
 					return;
 				}
-				vi.stubEnv("PI_PROJECT_SANDBOX", "1");
 				const { cwd, command } = checkout();
 				fs.writeFileSync(path.join(cwd, file), `test:\n\t${command}\n`);
 				const result = await extension(false, undefined, cwd).invoke("bash", {
@@ -466,7 +531,6 @@ net.createConnection(1, '127.0.0.1').on('error', error => {
 		);
 
 		test("sandboxed Bash advertises how to write build outputs without changing source", () => {
-			vi.stubEnv("PI_PROJECT_SANDBOX", "1");
 			const { cwd } = checkout();
 			const tool = extension(false, undefined, cwd).guidance("bash");
 			assert.match(tool.guidelines.join(" "), /PI_SANDBOX_SCRATCH/);
@@ -482,7 +546,6 @@ net.createConnection(1, '127.0.0.1').on('error', error => {
 				skip(true, "npm is not installed");
 				return;
 			}
-			vi.stubEnv("PI_PROJECT_SANDBOX", "1");
 			const { cwd } = checkout();
 			fs.writeFileSync(
 				path.join(cwd, "package.json"),
@@ -500,7 +563,6 @@ net.createConnection(1, '127.0.0.1').on('error', error => {
 		test.each([undefined, "codemode-call"])(
 			"enforces the same disk, network and credential restrictions for Bash (parent: %s)",
 			async (parent) => {
-				vi.stubEnv("PI_PROJECT_SANDBOX", "1");
 				vi.stubEnv("GH_TOKEN", "test-fake-token");
 				vi.stubEnv("SSH_AUTH_SOCK", "/tmp/test-fake-agent");
 				const { cwd, root, outside, command } = checkout();
@@ -536,7 +598,6 @@ net.createConnection(1, '127.0.0.1').on('error', error => {
 				skip(true, "Swift compiler or macOS SDK is not installed");
 				return;
 			}
-			vi.stubEnv("PI_PROJECT_SANDBOX", "1");
 			const { cwd, command } = checkout();
 			fs.writeFileSync(
 				path.join(cwd, "hello.swift"),
@@ -562,7 +623,6 @@ execFileSync(binary, [], { stdio: 'inherit' });
 		}, 20_000);
 
 		test("a user-selected toolchain on PATH is readable but not writable", async () => {
-			vi.stubEnv("PI_PROJECT_SANDBOX", "1");
 			const { cwd } = checkout();
 			const install = path.join(project(), "toolchain");
 			const bin = path.join(install, "bin");
@@ -596,7 +656,6 @@ console.log('toolchain remains read-only');
 		});
 
 		test("nested background start and restart stay sandboxed", async () => {
-			vi.stubEnv("PI_PROJECT_SANDBOX", "1");
 			const { cwd, command } = checkout();
 			const pi = extension(false, undefined, cwd);
 			const name = "sandbox-probe";
@@ -615,7 +674,6 @@ console.log('toolchain remains read-only');
 		});
 
 		test("another checkout cannot discover, read or restart an existing background job", async () => {
-			vi.stubEnv("PI_PROJECT_SANDBOX", "1");
 			const first = extension(false, undefined, checkout().cwd);
 			const second = extension(false, undefined, checkout().cwd);
 			const name = "first-checkout-only";
@@ -641,7 +699,6 @@ console.log('toolchain remains read-only');
 		});
 
 		test("outside Git, even a permissive rule cannot launch Bash or a background job", async () => {
-			vi.stubEnv("PI_PROJECT_SANDBOX", "1");
 			const pi = extension(false, undefined, project(["Bash(*)"]));
 			for (const result of [
 				await pi.invoke("bash", { command: "echo must-not-run" }),
@@ -657,7 +714,6 @@ console.log('toolchain remains read-only');
 		});
 
 		test("Code Mode can edit project files but cannot read or write outside via built-in path aliases", async () => {
-			vi.stubEnv("PI_PROJECT_SANDBOX", "1");
 			const { cwd, outside, root } = checkout();
 			const pi = extension(false, undefined, cwd);
 			const written = await pi.invoke(
@@ -694,7 +750,6 @@ console.log('toolchain remains read-only');
 		});
 
 		test("an unsupported shell command cannot be remembered or run headlessly", async () => {
-			vi.stubEnv("PI_PROJECT_SANDBOX", "1");
 			const { cwd } = checkout();
 			const command = "echo $(echo must-not-run)";
 			const headless = await extension(false, undefined, cwd).invoke("bash", {
@@ -713,7 +768,6 @@ console.log('toolchain remains read-only');
 		});
 
 		test("explicit denies still apply and MCP cannot publish through Code Mode", async () => {
-			vi.stubEnv("PI_PROJECT_SANDBOX", "1");
 			const { cwd, root } = checkout();
 			fs.writeFileSync(
 				path.join(root, ".pi", "permissions.local.json"),
@@ -1066,6 +1120,8 @@ test("allowlisted background commands start headlessly without prompting", async
 			fs.readFileSync(path.join(pi.ctx.cwd, "output.log"), "utf8") ===
 				"background-ready",
 	);
+	const finished = await pi.tool("wait", { name: "allowed" });
+	assert.match(finished.content[0].text, /exited \(0\)/);
 });
 
 test("deny rules block background commands even when normally allowlisted", async () => {
