@@ -1,6 +1,11 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { FindingSchema, runReview } from "./lib/review.ts";
+import {
+	FindingSchema,
+	FollowUpSchema,
+	PreviousReviewSchema,
+	runReview,
+} from "./lib/review.ts";
 
 export default function reviewExtension(pi: ExtensionAPI): void {
 	const active = new Set<AbortController>();
@@ -14,6 +19,8 @@ export default function reviewExtension(pi: ExtensionAPI): void {
 			"Review explicit local base/head commits against the original request in a fresh read-only child. Returns structured, revision-pinned findings or an explicit no-findings result. Does not edit, execute repository code, or publish feedback.",
 		promptGuidelines: [
 			"Use review_pr only for requested independent review. Resolve/fetch remote PR revisions in the parent using the GitHub workflow first. An empty findings array is not proof of verification or permission to merge.",
+			"Be the driver's review counterpart: review, propose changes, and use the review-pr skill to publish one confirmed comment-only review. Do not edit the project in this role. Agreement with a finding or clarification of the desired behavior does not authorize implementation. Switch to a fixer only when the user explicitly requests implementation.",
+			"For a revised head, include previous published threads when available. Report addressed and still-open threads separately from new findings, without reposting existing inline feedback. Report CI for the exact reviewed head separately.",
 		],
 		executionMode: "sequential",
 		outputSchema: Type.Union([
@@ -22,6 +29,8 @@ export default function reviewExtension(pi: ExtensionAPI): void {
 				baseSha: Type.String(),
 				headSha: Type.String(),
 				findings: Type.Array(FindingSchema),
+				previousHeadSha: Type.Optional(Type.String()),
+				followUp: Type.Optional(FollowUpSchema),
 			}),
 			Type.Object({ status: Type.Literal("failed"), error: Type.String() }),
 		]),
@@ -29,6 +38,7 @@ export default function reviewExtension(pi: ExtensionAPI): void {
 			base: Type.String({ minLength: 1 }),
 			head: Type.String({ minLength: 1 }),
 			request: Type.String({ minLength: 1, maxLength: 16_000 }),
+			previous: Type.Optional(PreviousReviewSchema),
 			maxRequests: Type.Optional(Type.Integer({ minimum: 1, maximum: 40 })),
 			timeoutSeconds: Type.Optional(Type.Integer({ minimum: 1, maximum: 180 })),
 		}),
@@ -49,9 +59,10 @@ export default function reviewExtension(pi: ExtensionAPI): void {
 					content: [
 						{
 							type: "text",
-							text: review.findings.length
-								? `Independent review: ${review.findings.length} findings.\n${JSON.stringify(review, null, 2)}`
-								: `Independent review: no findings for ${review.headSha}. Verification was not run.`,
+							text:
+								review.findings.length || review.followUp?.length
+									? `Independent review: ${review.findings.length} findings.\n${JSON.stringify(review, null, 2)}`
+									: `Independent review: no findings for ${review.headSha}. Verification was not run.`,
 						},
 					],
 					details: {},
