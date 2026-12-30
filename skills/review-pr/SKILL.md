@@ -1,18 +1,18 @@
 ---
 name: review-pr
-description: Review a pinned PR revision as the driver's independent counterpart, propose concrete changes, and publish confirmed inline feedback. For a local revision, report findings in chat.
+description: Review a pinned PR revision, propose concrete changes, and publish confirmed inline feedback. For a local revision, report findings in chat.
 ---
 
 # Review PR
 
-The driver implements. The reviewer independently assesses each revision, proposes concrete changes, and returns feedback to the driver. Stay in the review role throughout the discussion. Agreement with a finding (for example, “yes, we want CI”), a product clarification, new review comments, or a request for next steps does not authorize implementation. Update the finding or recommendation instead. Switch to the separate fixer workflow only on an explicit implementation request. Do not commit, push, or resolve threads as part of review.
+Review and propose changes without implementing them. Agreement with a finding, a clarification, or a request for next steps is not a request to fix it. Use the separate fixer workflow only when explicitly asked to implement changes. Do not commit, push, or resolve threads as part of review.
 
-## Assess and hand off
+## Review the revision
 
 1. Read the PR description, relevant threads and replies, and later clarifications with `gh` and `gh-kit`. Identify its current head and intended comparison base. Fetch revisions in the parent only when needed and authorized. Use the merge base against the target branch.
-2. Give `review_pr` the original request, consequential clarifications, and pinned base/head commits. Do not pass an expected verdict. On a new head, pass `previous: { head, threads }` when previously published findings are available. Each thread has an `id` (use a stable comment URL or ID) and a `problem` describing the current concern. Use the revision the driver followed up on as `previous.head`. The child only reads committed revisions and produces structured feedback. It cannot edit, run project tests, access MCP tools, or publish.
+2. Give `review_pr` the original request, consequential clarifications, and pinned base/head commits. Do not pass an expected verdict. On a new head, pass `previous: { head, threads }` when previously published findings are available. Each thread has an `id` (use a stable comment URL or ID) and a `problem` describing the current concern. Set `previous.head` to the earlier reviewed commit. The child only reads committed revisions and produces structured feedback. It cannot edit, run project tests, access MCP tools, or publish.
 3. Report evidence, severity, a file/line, and a proposed change for each finding. Keep the resolved base/head SHAs with the report. On follow-up, separate addressed and still-open threads from new findings. Do not file an existing finding as a new inline comment. Report observed CI status for the exact reviewed head separately from findings. An empty findings array does not establish that checks ran or that the PR is ready to merge.
-4. For local or chat-only review, stop at the handoff. For a GitHub review, prepare and preview one comment-only submission as below.
+4. For local or chat-only reviews, report findings in chat. For GitHub reviews, prepare and preview one comment-only review.
 
 ## Publish one GitHub review
 

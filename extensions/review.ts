@@ -19,7 +19,7 @@ export default function reviewExtension(pi: ExtensionAPI): void {
 			"Review explicit local base/head commits against the original request in a fresh read-only child. Returns structured, revision-pinned findings or an explicit no-findings result. Does not edit, execute repository code, or publish feedback.",
 		promptGuidelines: [
 			"Use review_pr only for requested independent review. Resolve/fetch remote PR revisions in the parent using the GitHub workflow first. An empty findings array is not proof of verification or permission to merge.",
-			"Be the driver's review counterpart: review, propose changes, and use the review-pr skill to publish one confirmed comment-only review. Do not edit the project in this role. Agreement with a finding or clarification of the desired behavior does not authorize implementation. Switch to a fixer only when the user explicitly requests implementation.",
+			"Review, propose changes, and use the review-pr skill to publish confirmed feedback. Agreement with a finding or clarification of the desired behavior does not authorize implementation. Use the fixer only when explicitly asked to implement changes.",
 			"For a revised head, include previous published threads when available. Report addressed and still-open threads separately from new findings, without reposting existing inline feedback. Report CI for the exact reviewed head separately.",
 		],
 		executionMode: "sequential",

@@ -326,7 +326,7 @@ test("finding citations must refer to a real line in the reviewed commit", async
 	assert.equal((await reviewer.review()).isError, true);
 });
 
-test("driver agreement with a finding is not authority to implement it", async () => {
+test("agreement with a finding does not authorize implementation", async () => {
 	const reviewer = await setup(() =>
 		response([call("submit_review", { findings: [] })]),
 	);
@@ -339,7 +339,7 @@ test("driver agreement with a finding is not authority to implement it", async (
 test("follow-up ties addressed and still-open feedback to the previous head", async () => {
 	const previousHead = head;
 	await writeFile(join(cwd, "entry.ts"), "export const value = 3;\n");
-	head = commit("Driver revision");
+	head = commit("Revised change");
 	const findings = [
 		{
 			severity: "medium",
