@@ -211,6 +211,7 @@ const sandboxControlTools = new Set([
 	"tasks",
 	"ask_user",
 	"sleep",
+	"fix_pr",
 ]);
 
 export default function permissionsExtension(pi: ExtensionAPI) {
