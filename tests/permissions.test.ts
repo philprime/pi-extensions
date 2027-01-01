@@ -1222,16 +1222,41 @@ test("preserves existing local Pi permission content when saving", async () => {
 	});
 });
 
-test("requires approval for a git commit despite a matching allow rule", async () => {
-	const projectDirectory = createProject(["git *"]);
+test("allows a git commit matching a configured allow rule", async () => {
 	const { result, selectCalls } = await invoke(
 		'git commit -m "message"',
-		projectDirectory,
+		createProject(["git *"]),
+	);
+
+	assert.equal(result, undefined);
+	assert.deepEqual(selectCalls, []);
+});
+
+test("prompts for a git commit without a matching allow rule", async () => {
+	const { result, selectCalls } = await invoke(
+		'git commit -m "message"',
+		createEmptyProject(),
 	);
 
 	assert.deepEqual(result, { block: true, reason: "Blocked by user" });
 	assert.equal(selectCalls.length, 1);
 	assert.match(selectCalls[0].message, /git commit -m "message"/);
+	assert.equal(selectCalls[0].options.length, 4);
+});
+
+test("denies a git commit matching both allow and deny rules", async () => {
+	const cwd = createEmptyProject();
+	writePiPermissions(cwd, {
+		allow: ["Bash(git *)"],
+		deny: ["Bash(git commit *)"],
+	});
+	const { result, selectCalls } = await invoke('git commit -m "message"', cwd);
+
+	assert.deepEqual(result, {
+		block: true,
+		reason: 'Bash command matches deny rule "Bash(git commit *)"',
+	});
+	assert.deepEqual(selectCalls, []);
 });
 
 test("requires approval for a git push after Git global options", async () => {
@@ -1449,7 +1474,7 @@ test("prompts for an unallowlisted command in a newline-separated script", async
 	assert.deepEqual(result, { block: true, reason: "Blocked by user" });
 	assert.equal(selectCalls.length, 1);
 	assert.match(selectCalls[0].message, /git commit -m "unexpected commit"/);
-	assert.equal(selectCalls[0].options.length, 3);
+	assert.equal(selectCalls[0].options.length, 4);
 });
 
 test("allows a pipeline when every command matches an allow rule", async () => {
@@ -4261,6 +4286,12 @@ describe("Git reference, attribute, and object inspection defaults", () => {
 			"check-attr --source=HEAD diff -- src",
 			"count-objects -vH",
 			"name-rev --name-only --refs='refs/heads/*' HEAD",
+			"cat-file -p 'HEAD:file with spaces'",
+			"cat-file -t HEAD",
+			"cat-file blob HEAD:README.md",
+			"cat-file --batch-check='%(objecttype) %(objectsize)' -Z",
+			"mv -vn -- 'old file' 'new file'",
+			"mv --dry-run old new",
 		]) {
 			const command = `${prefix} ${args}`;
 			test(`auto-allows ${command}`, async () => {
@@ -4287,6 +4318,22 @@ describe("Git reference, attribute, and object inspection defaults", () => {
 		"git --paginate name-rev HEAD",
 		"git -C repository -c core.pager=custom count-objects",
 		`git -C repository 'name-rev' '--h'elp`,
+		"git cat-file --filters HEAD:file",
+		"git cat-file --filt HEAD:file",
+		"git cat-file --batch --textconv",
+		"git cat-file --filter HEAD:file",
+		"git cat-file --batch-all-objects --batch",
+		"git cat-file --unknown HEAD",
+		"git cat-file -p @args",
+		'git cat-file -p "$object"',
+		"git --paginate cat-file -p HEAD",
+		"git mv old new",
+		"git mv -nf old new",
+		"git mv --dry-run --no-dry-run old new",
+		"git mv -- old --dry-run",
+		"git mv --dry-run --unknown old new",
+		"git mv --dry-run @args new",
+		"git -C repository mv --dry-run src/* new",
 	]) {
 		test(`keeps ${command} behind approval despite a broad rule`, async () => {
 			const { result, selectCalls } = await invoke(
@@ -4298,23 +4345,34 @@ describe("Git reference, attribute, and object inspection defaults", () => {
 		});
 	}
 
-	test("prompts only for the unapproved stage", async () => {
+	test.each([
+		["git count-objects -v", "git name-rev --unknown HEAD"],
+		["git cat-file -p HEAD", "git mv old new"],
+	])("prompts only for the unapproved stage after %s", async (safe, unsafe) => {
 		const { result, selectCalls } = await invoke(
-			"git count-objects -v && git name-rev --unknown HEAD",
+			`${safe} && ${unsafe}`,
 			createEmptyProject(),
 		);
 		assert.deepEqual(result, { block: true, reason: "Blocked by user" });
 		assert.equal(selectCalls.length, 1);
-		assert.match(selectCalls[0].message, /name-rev --unknown/);
+		assert.ok(selectCalls[0].message.includes(unsafe));
 	});
 
-	test("preserves explicit denies", async () => {
+	test.each([
+		["count-objects", "-v"],
+		["cat-file", "-p HEAD"],
+		["mv", "--dry-run old new"],
+	])("preserves explicit denies for git %s", async (subcommand, args) => {
 		const cwd = createEmptyProject();
-		writePiPermissions(cwd, { deny: ["Bash(git count-objects *)"] });
-		const { result, selectCalls } = await invoke("git count-objects -v", cwd);
+		const rule = `Bash(git ${subcommand} *)`;
+		writePiPermissions(cwd, { deny: [rule] });
+		const { result, selectCalls } = await invoke(
+			`git ${subcommand} ${args}`,
+			cwd,
+		);
 		assert.deepEqual(result, {
 			block: true,
-			reason: 'Bash command matches deny rule "Bash(git count-objects *)"',
+			reason: `Bash command matches deny rule "${rule}"`,
 		});
 		assert.deepEqual(selectCalls, []);
 	});
@@ -5461,6 +5519,6 @@ test("prompts for an unallowlisted command after shell control operators", async
 		);
 		assert.equal(selectCalls.length, 1, command);
 		assert.match(selectCalls[0].message, /git commit -m commit/, command);
-		assert.equal(selectCalls[0].options.length, 3, command);
+		assert.equal(selectCalls[0].options.length, 4, command);
 	}
 });
