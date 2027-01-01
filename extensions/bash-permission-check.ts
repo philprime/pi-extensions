@@ -6,6 +6,7 @@ export type BashPermissionRequest = {
 	allowRules: string[];
 	denyRules: string[];
 	sessionRules: string[];
+	sandbox?: boolean;
 };
 
 export type BashPermissionResult = {

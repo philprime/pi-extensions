@@ -2454,6 +2454,20 @@ function hasShortOption(
 	return false;
 }
 
+// A writable checkout makes the automatic sandbox allowance inappropriate
+// for deletion tools and wrappers that can hide the actual command.
+function requiresSandboxApproval(command: string): boolean {
+	const [executable] = evaluatedShellWords(command);
+	if (!executable) return true;
+	const name = path.basename(executable).toLowerCase();
+	return (
+		BLOCKED_FIRST_WORDS.has(name) ||
+		["unlink", "truncate", "env", "command", "exec", "sudo", "xargs"].includes(
+			name,
+		)
+	);
+}
+
 function isBlockedCommand(command: string, cwd: string): boolean {
 	const words = evaluatedShellWords(command);
 	const name = words[0];
@@ -2777,6 +2791,14 @@ function literalInspectionWords(command: string): string[] | undefined {
 	);
 }
 
+export function literalSimpleCommandWords(
+	command: string,
+): string[] | undefined {
+	if (command.length > 8192 || /[^\S \t]/.test(command)) return undefined;
+	if (splitShellCommands(command)?.length !== 1) return undefined;
+	return literalLintWords(command);
+}
+
 function isReadOnlyProcessOrManualCommand(command: string): boolean {
 	const words = literalInspectionWords(command);
 	if (!words) return false;
@@ -3027,6 +3049,7 @@ export function evaluateBashPermissions({
 	allowRules,
 	denyRules,
 	sessionRules,
+	sandbox,
 }: BashPermissionRequest): BashPermissionResult {
 	let commands = splitShellCommands(command);
 	const denyCandidates = commands?.length ? commands : [command];
@@ -3059,7 +3082,14 @@ export function evaluateBashPermissions({
 	if (deniedRule) return { deniedRule, commands: [] };
 	return {
 		commands: commandCandidates.map((candidate) => {
+			const needsApproval =
+				sandbox &&
+				commands !== undefined &&
+				requiresSandboxApproval(
+					parseOutputRedirections(candidate)?.command ?? candidate,
+				);
 			const allowed =
+				!needsApproval &&
 				commands !== undefined &&
 				isAllowedSimpleCommand(
 					candidate,
@@ -3081,7 +3111,9 @@ export function evaluateBashPermissions({
 				allowed,
 				parsedCommand: parsed?.command,
 				sessionApprovable:
-					parsed !== undefined && !isBlockedCommand(parsed.command, cwd),
+					!needsApproval &&
+					parsed !== undefined &&
+					!isBlockedCommand(parsed.command, cwd),
 				defaultRule: suggestedRule(parsed?.command ?? candidate),
 			};
 		}),

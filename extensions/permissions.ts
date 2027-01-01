@@ -1,12 +1,23 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+	createBashToolDefinition,
+	type ExtensionAPI,
+} from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import {
 	type BashPermissionResult,
 	checkBashPermissions,
 } from "./bash-permission-check.ts";
 import { DEFAULT_ALLOW_RULES, globMatches } from "./bash-permission-parser.ts";
+import {
+	createSandboxBashOperations,
+	outputScope,
+	projectSandboxEnabled,
+	sandboxCheckout,
+	sandboxFilePath,
+} from "./project-sandbox.ts";
 import { backgroundJobCommand } from "./run.ts";
 
 function readJsonFile(filePath: string): unknown {
@@ -194,7 +205,124 @@ function approvalMessage(
 		.join("\n");
 }
 
+const sandboxFileTools = new Set(["read", "write", "edit"]);
+const sandboxControlTools = new Set([
+	"codemode",
+	"background",
+	"bash",
+	"tasks",
+	"ask_user",
+	"sleep",
+	"fix_pr",
+]);
+
 export default function permissionsExtension(pi: ExtensionAPI) {
+	const sandbox = projectSandboxEnabled();
+	if (sandbox) {
+		const operations = createSandboxBashOperations();
+		const bash = createBashToolDefinition(process.cwd(), {
+			operations,
+			exposeSessionEnvironment: false,
+		});
+		const parameters = Type.Object({
+			...bash.parameters.properties,
+			extraWrite: Type.Optional(
+				Type.Object({
+					directory: Type.String({
+						description:
+							"Absolute path to an existing empty output directory outside the checkout.",
+					}),
+					reason: Type.String({ minLength: 1, maxLength: 300 }),
+				}),
+			),
+		});
+		pi.registerTool({
+			...bash,
+			parameters,
+			async execute(id, input, signal, update, ctx) {
+				const { command, timeout, extraWrite } = input;
+				if (extraWrite === undefined)
+					return bash.execute(id, input, signal, update, ctx);
+				const session = sessionApprovals;
+				const cwd = ctx.cwd;
+				const { directory, reason } = extraWrite;
+				const current = () => {
+					if (
+						session !== sessionApprovals ||
+						signal?.aborted ||
+						ctx.cwd !== cwd
+					)
+						throw new Error("Output approval cancelled or session changed.");
+				};
+				try {
+					if (!ctx.hasUI)
+						throw new Error(
+							"Additional writes require approval and no UI is available.",
+						);
+					if (!reason.trim())
+						throw new Error("Explain why this output directory is required.");
+					const grant = outputScope(command, cwd, directory);
+					const approval = approvalQueue.then(async () => {
+						current();
+						const choice = await ctx.ui.select(
+							[
+								"Allow this command and its subprocesses to write outside the checkout?",
+								`Command: ${JSON.stringify(command)}`,
+								`Working directory: ${JSON.stringify(grant.working.directory)}`,
+								`Output directory: ${JSON.stringify(grant.output.directory)}`,
+								`Reason: ${JSON.stringify(reason)}`,
+								"Only this run. Network and protected files remain blocked.",
+							].join("\n"),
+							["Allow once", "Deny"],
+						);
+						if (choice !== "Allow once")
+							throw new Error("Additional writes denied.");
+					});
+					approvalQueue = approval.catch(() => {});
+					await approval;
+					current();
+					// Rules can change while the user is deciding. Never persist an output grant.
+					const checked = await checkBashPermissions({
+						command,
+						cwd,
+						allowRules: [],
+						denyRules: bashDenyRules(cwd),
+						sessionRules: [],
+						sandbox: true,
+					});
+					current();
+					if (checked.deniedRule !== undefined)
+						throw new Error("Command matches a deny rule.");
+					const once = createBashToolDefinition(cwd, {
+						operations: createSandboxBashOperations(grant),
+						exposeSessionEnvironment: false,
+					});
+					return await once.execute(
+						id,
+						{ command, timeout },
+						signal,
+						update,
+						ctx,
+					);
+				} catch (error) {
+					if (signal?.aborted) throw error;
+					return {
+						content: [
+							{ type: "text" as const, text: (error as Error).message },
+						],
+						details: undefined,
+						isError: true,
+					};
+				}
+			},
+			promptGuidelines: [
+				"Only when the task needs external output, request extraWrite with an existing empty directory and a reason. This requires one-time human approval, not a retry after failure.",
+				"Bash and background jobs run offline with broad local reads and writes limited to the current Git checkout and scratch. Respect protected files and preserve uncommitted changes. Use `printenv PI_SANDBOX_SCRATCH` to find the writable directory for build outputs.",
+				"Run read-only Git inspection as one Git command, then filter the result with Code Mode if needed. Publishing and other operations that require host access must be done by the user outside the sandbox.",
+			],
+		});
+		pi.on("user_bash", () => ({ operations }));
+	}
 	let approvalQueue = Promise.resolve();
 	let sessionApprovals = new Map<string, Set<string>>();
 	let mcpSessionApprovals = new Map<string, Set<string>>();
@@ -208,6 +336,25 @@ export default function permissionsExtension(pi: ExtensionAPI) {
 	pi.on("session_shutdown", resetSessionApprovals);
 
 	pi.on("tool_call", async (event, ctx) => {
+		if (sandbox) {
+			if (sandboxFileTools.has(event.toolName)) {
+				try {
+					const input = event.input as { path?: unknown };
+					input.path = sandboxFilePath(
+						ctx.cwd,
+						input.path,
+						event.toolName as "read" | "write" | "edit",
+					);
+				} catch (error) {
+					return { block: true, reason: (error as Error).message };
+				}
+			} else if (!sandboxControlTools.has(event.toolName)) {
+				return {
+					block: true,
+					reason: `Tool ${event.toolName} is not available in project sandbox mode (MCP and other unconfined tools are disabled).`,
+				};
+			}
+		}
 		if (
 			event.toolName.startsWith("mcp__") ||
 			MCP_RESOURCE_TOOLS.has(event.toolName)
@@ -325,14 +472,25 @@ export default function permissionsExtension(pi: ExtensionAPI) {
 		};
 		if (event.toolName === "background") {
 			if (input.action === "restart") {
-				const job = backgroundJobCommand(String(input.name ?? ""));
-				cwd = job.cwd;
-				input = { command: job.command };
+				try {
+					const job = backgroundJobCommand(String(input.name ?? ""), ctx.cwd);
+					cwd = job.cwd;
+					input = { command: job.command };
+				} catch (error) {
+					return { block: true, reason: (error as Error).message };
+				}
 			} else if (input.action !== "start") {
 				return undefined;
 			}
 		}
 
+		if (sandbox) {
+			try {
+				sandboxCheckout(cwd);
+			} catch (error) {
+				return { block: true, reason: (error as Error).message };
+			}
+		}
 		const approvals = sessionApprovals;
 		let sessionRules = approvals.get(cwd);
 		if (!sessionRules) {
@@ -349,6 +507,7 @@ export default function permissionsExtension(pi: ExtensionAPI) {
 				allowRules: rules,
 				denyRules,
 				sessionRules: [...sessionRules],
+				sandbox,
 			});
 		const approveFailedCheck = async (error: unknown) => {
 			const reason =
@@ -358,6 +517,7 @@ export default function permissionsExtension(pi: ExtensionAPI) {
 					block: true,
 					reason: "Session changed during permission approval",
 				};
+			if (sandbox) return { block: true, reason };
 			if (!ctx.hasUI)
 				return { block: true, reason: `${reason}. No UI is available.` };
 			ctx.ui.notify(reason, "error");
@@ -397,8 +557,12 @@ export default function permissionsExtension(pi: ExtensionAPI) {
 			};
 		}
 
-		if (checked.commands.every((candidate) => candidate.allowed))
-			return undefined;
+		const allowSandboxedSimpleCommand =
+			sandbox && checked.commands.length === 1;
+		const allowed = (candidate: BashPermissionResult["commands"][number]) =>
+			candidate.allowed ||
+			(allowSandboxedSimpleCommand && candidate.sessionApprovable);
+		if (checked.commands.every(allowed)) return undefined;
 
 		if (!ctx.hasUI) {
 			return {
@@ -433,10 +597,11 @@ export default function permissionsExtension(pi: ExtensionAPI) {
 					};
 				}
 				const stage = current.commands[0];
-				if (stage.allowed) continue;
+				if (allowed(stage)) continue;
 				// Save only executable commands whose syntax and output paths passed validation.
-				const amendable = stage.parsedCommand !== undefined;
-				const { sessionApprovable, defaultRule } = stage;
+				const amendable = !sandbox && stage.parsedCommand !== undefined;
+				const sessionApprovable = !sandbox && stage.sessionApprovable;
+				const { defaultRule } = stage;
 				const sessionChoice = "Allow for this session";
 				const saveChoice = `Yes, and don’t ask again for: ${defaultRule}`;
 				const choice = await ctx.ui.select(
