@@ -5,6 +5,7 @@ import {
 	createBashToolDefinition,
 	type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import {
 	type BashPermissionResult,
 	checkBashPermissions,
@@ -12,6 +13,7 @@ import {
 import { DEFAULT_ALLOW_RULES, globMatches } from "./bash-permission-parser.ts";
 import {
 	createSandboxBashOperations,
+	outputScope,
 	projectSandboxEnabled,
 	sandboxCheckout,
 	sandboxFilePath,
@@ -218,13 +220,104 @@ export default function permissionsExtension(pi: ExtensionAPI) {
 	const sandbox = projectSandboxEnabled();
 	if (sandbox) {
 		const operations = createSandboxBashOperations();
+		const bash = createBashToolDefinition(process.cwd(), {
+			operations,
+			exposeSessionEnvironment: false,
+		});
+		const parameters = Type.Object({
+			...bash.parameters.properties,
+			extraWrite: Type.Optional(
+				Type.Object({
+					directory: Type.String({
+						description:
+							"Absolute path to an existing empty output directory outside the checkout.",
+					}),
+					reason: Type.String({ minLength: 1, maxLength: 300 }),
+				}),
+			),
+		});
 		pi.registerTool({
-			...createBashToolDefinition(process.cwd(), {
-				operations,
-				exposeSessionEnvironment: false,
-			}),
+			...bash,
+			parameters,
+			async execute(id, input, signal, update, ctx) {
+				const { command, timeout, extraWrite } = input;
+				if (extraWrite === undefined)
+					return bash.execute(id, input, signal, update, ctx);
+				const session = sessionApprovals;
+				const cwd = ctx.cwd;
+				const { directory, reason } = extraWrite;
+				const current = () => {
+					if (
+						session !== sessionApprovals ||
+						signal?.aborted ||
+						ctx.cwd !== cwd
+					)
+						throw new Error("Output approval cancelled or session changed.");
+				};
+				try {
+					if (!ctx.hasUI)
+						throw new Error(
+							"Additional writes require approval and no UI is available.",
+						);
+					if (!reason.trim())
+						throw new Error("Explain why this output directory is required.");
+					const grant = outputScope(command, cwd, directory);
+					const approval = approvalQueue.then(async () => {
+						current();
+						const choice = await ctx.ui.select(
+							[
+								"Allow this command and its subprocesses to write outside the checkout?",
+								`Command: ${JSON.stringify(command)}`,
+								`Working directory: ${JSON.stringify(grant.working.directory)}`,
+								`Output directory: ${JSON.stringify(grant.output.directory)}`,
+								`Reason: ${JSON.stringify(reason)}`,
+								"Only this run. Network and protected files remain blocked.",
+							].join("\n"),
+							["Allow once", "Deny"],
+						);
+						if (choice !== "Allow once")
+							throw new Error("Additional writes denied.");
+					});
+					approvalQueue = approval.catch(() => {});
+					await approval;
+					current();
+					// Rules can change while the user is deciding. Never persist an output grant.
+					const checked = await checkBashPermissions({
+						command,
+						cwd,
+						allowRules: [],
+						denyRules: bashDenyRules(cwd),
+						sessionRules: [],
+						sandbox: true,
+					});
+					current();
+					if (checked.deniedRule !== undefined)
+						throw new Error("Command matches a deny rule.");
+					const once = createBashToolDefinition(cwd, {
+						operations: createSandboxBashOperations(grant),
+						exposeSessionEnvironment: false,
+					});
+					return await once.execute(
+						id,
+						{ command, timeout },
+						signal,
+						update,
+						ctx,
+					);
+				} catch (error) {
+					if (signal?.aborted) throw error;
+					return {
+						content: [
+							{ type: "text" as const, text: (error as Error).message },
+						],
+						details: undefined,
+						isError: true,
+					};
+				}
+			},
 			promptGuidelines: [
-				"Bash and background jobs run offline in the current Git checkout. Use read, edit and write for source files. Use `printenv PI_SANDBOX_SCRATCH` to find the writable directory for build outputs.",
+				"Only when the task needs external output, request extraWrite with an existing empty directory and a reason. This requires one-time human approval, not a retry after failure.",
+				"Bash and background jobs run offline with broad local reads and writes limited to the current Git checkout and scratch. Respect protected files and preserve uncommitted changes. Use `printenv PI_SANDBOX_SCRATCH` to find the writable directory for build outputs.",
 				"Run read-only Git inspection as one Git command, then filter the result with Code Mode if needed. Publishing and other operations that require host access must be done by the user outside the sandbox.",
 			],
 		});
@@ -250,7 +343,7 @@ export default function permissionsExtension(pi: ExtensionAPI) {
 					input.path = sandboxFilePath(
 						ctx.cwd,
 						input.path,
-						event.toolName === "write",
+						event.toolName as "read" | "write" | "edit",
 					);
 				} catch (error) {
 					return { block: true, reason: (error as Error).message };
@@ -414,6 +507,7 @@ export default function permissionsExtension(pi: ExtensionAPI) {
 				allowRules: rules,
 				denyRules,
 				sessionRules: [...sessionRules],
+				sandbox,
 			});
 		const approveFailedCheck = async (error: unknown) => {
 			const reason =

@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import {
 	type BashOperations,
 	createLocalBashOperations,
@@ -17,7 +18,70 @@ import {
 const seatbelt = "/usr/bin/sandbox-exec";
 const systemPath = "/usr/bin:/bin:/usr/sbin:/sbin";
 const stateKey = Symbol.for("@philprime/pi-extensions/project-sandbox-scratch");
-const protectedName = /^(\.git|\.pi|\.env(?:\..*)?|\.npmrc|\.netrc)$/i;
+// Keep the Pi file tools and Seatbelt on the same path policy. These are
+// literal path components or sequences, not patterns supplied by the checkout.
+const protectedPaths = [
+	".git",
+	".pi",
+	".npmrc",
+	".netrc",
+	".git-credentials",
+	"opt/homebrew/etc",
+	"opt/homebrew/var",
+	"usr/local/etc",
+	"usr/local/var",
+	".ssh",
+	".gnupg",
+	".aws",
+	".azure",
+	".kube",
+	".docker/config.json",
+	".config/gcloud",
+	".config/gh",
+	".config/glab-cli",
+	".config/git/credentials",
+	".config/op",
+	".cargo/credentials",
+	".cargo/credentials.toml",
+	".pypirc",
+	".authinfo",
+	".password-store",
+	".local/share/keyrings",
+	".bash_history",
+	".zsh_history",
+	"Library/Keychains",
+	"Library/Safari",
+	"Library/Cookies",
+	"Library/Containers/com.apple.Safari",
+	"Library/Group Containers/group.com.apple.Safari",
+	...[
+		"Google/Chrome",
+		"Chromium",
+		"Firefox",
+		"BraveSoftware",
+		"Microsoft Edge",
+		"Arc",
+		"Vivaldi",
+		"Opera Software",
+	].map((name) => "Library/Application Support/" + name),
+	".mozilla",
+	".config/google-chrome",
+	".config/chromium",
+];
+// Seatbelt regexes lack inline case flags. Expand ASCII letters once for both engines.
+const protectedPatterns = [
+	...protectedPaths.map((name) => name.replaceAll(".", "[.]")),
+	"[.]env([.][^/]*)?",
+].map(
+	(pattern) =>
+		"/" +
+		pattern.replace(
+			/[a-z]/gi,
+			(letter) => "[" + letter.toLowerCase() + letter.toUpperCase() + "]",
+		) +
+		"(/|$)",
+);
+const protectedPath = new RegExp(protectedPatterns.join("|"));
 
 export function projectSandboxEnabled(): boolean {
 	return process.platform === "darwin";
@@ -45,6 +109,7 @@ function validatedCheckout(cwd: string) {
 		const checkout = resolveGitCheckout(projectGit(), cwd);
 		if (
 			checkout.root === "/" ||
+			protectedPath.test(checkout.root) ||
 			within(checkout.root, fs.realpathSync(os.homedir()))
 		)
 			throw new Error("Refusing an overly broad checkout");
@@ -142,16 +207,78 @@ function configuredToolchains(): string[] {
 	});
 }
 
+function directoryIdentity(directory: string) {
+	const stat = fs.statSync(directory, { bigint: true });
+	if (!stat.isDirectory()) throw new Error("Expected a directory.");
+	return { directory, device: stat.dev, inode: stat.ino };
+}
+
+// Snapshot the destination before prompting, then compare again at launch.
+// A path alone would let a replacement directory inherit the user's consent.
+export function outputScope(command: string, cwd: string, requested: string) {
+	const root = sandboxCheckout(cwd);
+	if (!path.isAbsolute(requested) || protectedPath.test(requested))
+		throw new Error("Specify an absolute, unprotected output directory.");
+	const directory = fs.realpathSync(requested);
+	if (
+		within(root, directory) ||
+		within(directory, root) ||
+		within(directory, fs.realpathSync(os.homedir())) ||
+		protectedPath.test(directory) ||
+		within(path.resolve(getAgentDir()), directory) ||
+		fs.readdirSync(directory).length !== 0
+	)
+		throw new Error(
+			"Additional writes require an empty, unprotected directory outside the checkout.",
+		);
+	if (gitInspection(command, cwd))
+		throw new Error("Git inspection is read-only.");
+	const head = execFileSync(
+		projectGit(),
+		["rev-parse", "--revs-only", "HEAD"],
+		{
+			cwd: root,
+			encoding: "utf8",
+			timeout: 2000,
+			env: {
+				PATH: systemPath,
+				GIT_CONFIG_GLOBAL: "/dev/null",
+				GIT_CONFIG_NOSYSTEM: "1",
+				GIT_NO_LAZY_FETCH: "1",
+			},
+			stdio: ["ignore", "pipe", "ignore"],
+		},
+	).trim();
+	return {
+		command,
+		requested,
+		head,
+		checkout: directoryIdentity(root),
+		working: directoryIdentity(fs.realpathSync(cwd)),
+		output: directoryIdentity(directory),
+	};
+}
+
+type OutputScope = ReturnType<typeof outputScope>;
+
 export function sandboxLaunch(
 	command: string,
 	cwd: string,
 	expectedRoot?: string,
+	grant?: OutputScope,
 ) {
 	const checkout = validatedCheckout(cwd);
 	const { root } = checkout;
 	if (expectedRoot !== undefined && root !== expectedRoot)
 		throw new Error(
 			"Project sandbox checkout changed since the background job was created.",
+		);
+	if (
+		grant &&
+		!isDeepStrictEqual(grant, outputScope(command, cwd, grant.requested))
+	)
+		throw new Error(
+			"Command, checkout or output directory changed during approval.",
 		);
 	const scratch = scratchFor(root);
 	const inspection = gitInspection(command, cwd);
@@ -170,48 +297,9 @@ export function sandboxLaunch(
 	const nodeBin = path.dirname(fs.realpathSync(process.execPath));
 	const toolchains = configuredToolchains();
 	const developer = developerDirectory();
-	const bundle = developer?.endsWith(".app/Contents/Developer")
-		? path.resolve(developer, "../..")
-		: developer;
-	const readRoots = [
-		root,
-		scratch,
-		"/System/Library",
-		"/usr/bin",
-		"/usr/lib",
-		"/usr/libexec",
-		"/bin",
-		"/sbin",
-		"/usr/sbin",
-		"/Library/Developer",
-		"/Library/Apple/System/Library",
-		// Include keg targets as well as the prefix's runtime entry points.
-		...[
-			"Cellar",
-			"Frameworks",
-			"bin",
-			"include",
-			"lib",
-			"opt",
-			"sbin",
-			"share",
-		].map((directory) => path.join("/opt/homebrew", directory)),
-		"/usr/local/bin",
-		"/usr/local/lib",
-		path.resolve(nodeBin, "../lib/node_modules/npm"),
-		...toolchains,
-		...(bundle ? [bundle] : []),
-	];
-	const readableFiles = [
-		"/",
-		fs.realpathSync(process.execPath),
-		path.join(nodeBin, "npm"),
-		path.join(nodeBin, "npx"),
-		"/Library/Preferences/com.apple.dt.Xcode.plist",
-		"/dev/null",
-		"/dev/urandom",
-		"/dev/random",
-	];
+	const searchPath = (process.env.PATH ?? "")
+		.split(path.delimiter)
+		.filter((entry) => path.isAbsolute(entry));
 	const profile = [
 		"(version 1)",
 		"(allow default)",
@@ -219,25 +307,35 @@ export function sandboxLaunch(
 		"(deny mach-lookup)",
 		"(deny process-info* (require-not (target self)))",
 		"(deny signal)",
-		"(deny file-read*)",
-		`(allow file-read* ${readRoots.map(subpath).join(" ")} ${readableFiles.map(literal).join(" ")})`,
-		// Path traversal and system lookups need metadata, not contents.
-		"(allow file-read-metadata)",
-		// Seatbelt's regex engine does not honor inline case flags.
-		'(deny file-read* (regex #"/[.]([gG][iI][tT]|[pP][iI]|[nN][pP][mM][rR][cC]|[nN][eE][tT][rR][cC])(/|$)|/[.][eE][nN][vV]([.]|/|$)"))',
+		"(deny file-write*)",
+		// Inspections with Git metadata access remain read-only in the checkout.
+		`(allow file-write* ${inspection ? "" : subpath(root)} ${subpath(scratch)} ${literal("/dev/null")})`,
+		...(grant
+			? [
+					`(allow file-write* ${subpath(grant.output.directory)})`,
+					`(deny file-write* ${literal(grant.output.directory)})`,
+				]
+			: []),
+		...protectedPatterns.map(
+			(pattern) => `(deny file-read* file-write* (regex #"${pattern}"))`,
+		),
+		`(deny file-read* file-write* ${subpath(path.resolve(getAgentDir()))})`,
 		...(rgBinary
 			? [`(allow file-read* ${literal(rg)} ${literal(rgBinary)})`]
 			: []),
 		...(metadata
 			? [
+					...(gitCheckout.directory !== gitCheckout.common
+						? [
+								`(allow file-read-metadata ${literal(path.dirname(gitCheckout.directory))})`,
+							]
+						: []),
 					`(allow file-read* ${metadata.files.map(literal).join(" ")} ${metadata.directories.map(subpath).join(" ")})`,
 					// Git config and attributes may name helpers. No other executable
 					// gets to run with the Git metadata grant.
 					`(deny process-exec* (require-not ${literal(git)}))`,
 				]
 			: []),
-		"(deny file-write*)",
-		`(allow file-write* ${subpath(scratch)} ${literal("/dev/null")})`,
 	].join("\n");
 	return {
 		file: seatbelt,
@@ -260,9 +358,8 @@ export function sandboxLaunch(
 		env: {
 			PATH: [
 				...toolchains.map((directory) => path.join(directory, "bin")),
+				...searchPath,
 				nodeBin,
-				"/opt/homebrew/bin",
-				"/usr/local/bin",
 				...(rgBinary ? [path.dirname(rg)] : []),
 				...(developer ? [path.join(developer, "usr/bin")] : []),
 				systemPath,
@@ -286,13 +383,20 @@ export function sandboxLaunch(
 
 const shellArgument = (arg: string) => `'${arg.replaceAll("'", "'\\''")}'`;
 
-export function createSandboxBashOperations(): BashOperations {
+export function createSandboxBashOperations(
+	grant?: OutputScope,
+): BashOperations {
 	// Reuse Pi's streaming, cancellation and timeout handling. The outer shell
 	// receives only inert quoted argv, no startup hooks, and the same clean env.
 	const local = createLocalBashOperations({ shellPath: "/bin/bash" });
 	return {
 		exec(command, cwd, options) {
-			const spec = sandboxLaunch(command, cwd);
+			const spec = sandboxLaunch(
+				command,
+				cwd,
+				grant?.checkout.directory,
+				grant,
+			);
 			return local.exec(
 				`exec ${[spec.file, ...spec.args].map(shellArgument).join(" ")}`,
 				spec.cwd,
@@ -305,7 +409,7 @@ export function createSandboxBashOperations(): BashOperations {
 export function sandboxFilePath(
 	cwd: string,
 	input: unknown,
-	create: boolean,
+	operation: "read" | "edit" | "write",
 ): string {
 	const root = sandboxCheckout(cwd);
 	if (typeof input !== "string" || !input)
@@ -313,17 +417,19 @@ export function sandboxFilePath(
 	const filename = input.startsWith("file://") ? fileURLToPath(input) : input;
 	const blocked = () =>
 		new Error(
-			"Project sandbox blocks paths outside the checkout and protected files.",
+			"Project sandbox blocks protected files and writes outside the checkout.",
 		);
-	if (filename === "~" || filename.startsWith("~/")) throw blocked();
-	const candidate = path.resolve(fs.realpathSync(cwd), filename);
+	const candidate = path.resolve(
+		fs.realpathSync(cwd),
+		filename.startsWith("~/")
+			? path.join(os.homedir(), filename.slice(2))
+			: filename,
+	);
 	const check = (target: string) => {
 		if (
-			!within(root, target) ||
-			path
-				.relative(root, target)
-				.split(path.sep)
-				.some((part) => protectedName.test(part))
+			(operation !== "read" && !within(root, target)) ||
+			protectedPath.test(target) ||
+			within(path.resolve(getAgentDir()), target)
 		)
 			throw blocked();
 	};
@@ -336,7 +442,7 @@ export function sandboxFilePath(
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 			// Read and edit must not retry alternative spellings outside this check.
-			if (!create)
+			if (operation !== "write")
 				throw new Error(
 					"Project sandbox requires an existing path as written.",
 				);

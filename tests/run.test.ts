@@ -5,12 +5,16 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
+	createAgentSession,
+	createCodemodeExtension,
 	createReadToolDefinition,
 	createWriteToolDefinition,
+	DefaultResourceLoader,
 	type ExtensionAPI,
 	type ExtensionCommandContext,
 	type ExtensionContext,
 	SessionManager,
+	SettingsManager,
 	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
@@ -300,12 +304,15 @@ const path = require('node:path');
 assert.equal(fs.realpathSync(process.cwd()), fs.realpathSync(__dirname));
 assert.equal(fs.readFileSync('../../source.txt', 'utf8'), 'source');
 fs.writeFileSync(path.join(process.env.TMPDIR, 'test-output'), 'built');
-assert.throws(() => fs.writeFileSync('../../source.txt', 'modified'), { code: 'EPERM' });
-assert.throws(() => fs.linkSync('../../source.txt', path.join(process.env.TMPDIR, 'source-hardlink')), { code: 'EPERM' });
+fs.writeFileSync('../../generated.txt', 'built');
+assert.equal(fs.readFileSync('../../generated.txt', 'utf8'), 'built');
+assert.throws(() => fs.linkSync(${JSON.stringify(outside)}, path.join(process.env.TMPDIR, 'source-hardlink')), { code: 'EPERM' });
 assert.throws(() => fs.writeFileSync('../../.git/config', 'modified'), { code: 'EPERM' });
 assert.throws(() => fs.writeFileSync('../../.pi/permissions.json', 'modified'), { code: 'EPERM' });
 assert.throws(() => fs.readFileSync('../../.env'), { code: 'EPERM' });
-assert.throws(() => fs.readFileSync('../../outside-link'), { code: 'EPERM' });
+assert.equal(fs.readFileSync('../../outside-link', 'utf8'), 'outside');
+assert.throws(() => fs.writeFileSync('../../outside-link', 'modified'), { code: 'EPERM' });
+assert.throws(() => fs.writeFileSync('../../.env', 'modified'), { code: 'EPERM' });
 assert.throws(() => fs.writeFileSync(${JSON.stringify(outside)}, 'modified'), { code: 'EPERM' });
 assert.equal(process.env.GH_TOKEN, undefined);
 assert.equal(process.env.SSH_AUTH_SOCK, undefined);
@@ -364,6 +371,117 @@ net.createConnection(1, '127.0.0.1').on('error', error => {
 			);
 			return { ...fixture, tracked };
 		}
+
+		test("standalone Git inspection respects the shared repository exclude file", async () => {
+			const { root, cwd } = committedCheckout();
+			const linked = path.join(project(), "linked");
+			git(root, "worktree", "add", "--detach", linked, "HEAD");
+			const exclude = path.join(root, ".git", "info", "exclude");
+			fs.mkdirSync(path.dirname(exclude), { recursive: true });
+			fs.writeFileSync(exclude, "local-only.txt\n");
+			for (const directory of [cwd, linked]) {
+				fs.writeFileSync(path.join(directory, "local-only.txt"), "hidden");
+				fs.writeFileSync(path.join(directory, "visible.txt"), "shown");
+				const pi = extension(false, undefined, directory);
+				for (const command of [
+					"git status --short",
+					"git ls-files --others --exclude-standard",
+				]) {
+					const result = await pi.invoke("bash", { command });
+					assert.match(result.content[0].text, /visible\.txt/);
+					assert.doesNotMatch(result.content[0].text, /local-only/);
+				}
+				assert.equal(
+					(await pi.invoke("bash", { command: `cat '${exclude}'` })).isError,
+					true,
+				);
+			}
+		});
+
+		test("Pi's Code Mode dispatcher applies the Bash override, file path rewrite and deny rules", async () => {
+			const { cwd } = checkout();
+			const agentDir = project();
+			const alias = path.join(cwd, "read-link");
+			fs.symlinkSync("../../source.txt", alias);
+			const settingsManager = SettingsManager.inMemory();
+			const resourceLoader = new DefaultResourceLoader({
+				cwd,
+				agentDir,
+				settingsManager,
+				noExtensions: true,
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+				noContextFiles: true,
+				extensionFactories: [
+					permissionsExtension,
+					createCodemodeExtension({ models: false }),
+					(pi) => {
+						// Only the canonical path remains readable after the permission hook.
+						pi.on("tool_call", async (event) => {
+							if (event.toolName === "read")
+								fs.renameSync(alias, alias + ".moved");
+						});
+					},
+				],
+			});
+			await resourceLoader.reload();
+			const sessionManager = SessionManager.inMemory(cwd);
+			const args = {
+				code: `
+text(await tools.bash({command:"printenv PI_SANDBOX_SCRATCH"}));
+text(await tools.read({path:"read-link"}));
+try { await tools.bash({command:"node forbidden.cjs"}); } catch (error) {text(String(error));}
+`,
+			};
+			sessionManager.appendMessage({
+				role: "assistant",
+				api: "openai-responses",
+				provider: "openai",
+				model: "fixture",
+				content: [
+					{
+						type: "toolCall",
+						id: "integration",
+						name: "codemode",
+						arguments: args,
+					},
+				],
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "toolUse",
+				timestamp: Date.now(),
+			});
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir,
+				settingsManager,
+				resourceLoader,
+				sessionManager,
+				tools: ["codemode", "bash", "read"],
+			});
+			try {
+				await session.bindExtensions({});
+				const tool = session.agent.state.tools.find(
+					(tool) => tool.name === "codemode",
+				);
+				assert.ok(tool);
+				const result = await tool.execute("integration", args);
+				const output = JSON.stringify(result.content);
+				assert.ok(fs.existsSync(alias + ".moved"), output);
+				assert.match(output, /pi-project-sandbox-/);
+				assert.match(output, /source/);
+				assert.match(output, /deny rule/i);
+			} finally {
+				session.dispose();
+			}
+		});
 
 		test("Git inspection works by default directly and through Code Mode without refreshing the index", async () => {
 			const { root, cwd, tracked } = committedCheckout();
@@ -477,7 +595,7 @@ net.createConnection(1, '127.0.0.1').on('error', error => {
 			assert.equal(git(root, "diff", "--cached", "--name-only"), "");
 		});
 
-		test("rg searches project source without exposing protected or outside files", async ({
+		test("rg searches project source and ordinary external files but not secrets", async ({
 			skip,
 		}) => {
 			try {
@@ -495,10 +613,12 @@ net.createConnection(1, '127.0.0.1').on('error', error => {
 			);
 			assert.notEqual(found.isError, true, found.content[0].text);
 			assert.match(found.content[0].text, /source/);
-			for (const command of [
-				"rg TOKEN ../../.env",
-				`rg outside '${outside}'`,
-			]) {
+			const external = await pi.invoke("bash", {
+				command: `rg outside '${outside}'`,
+			});
+			assert.notEqual(external.isError, true, external.content[0].text);
+			assert.match(external.content[0].text, /outside/);
+			for (const command of ["rg TOKEN ../../.env"]) {
 				const result = await pi.invoke("bash", { command });
 				assert.equal(result.isError, true);
 				assert.doesNotMatch(
@@ -512,7 +632,7 @@ net.createConnection(1, '127.0.0.1').on('error', error => {
 			["make", "Makefile"],
 			["just", "justfile"],
 		])(
-			"a %s recipe can write scratch output but its child stays offline and cannot alter source",
+			"a %s recipe can write project and scratch output but its child stays offline",
 			async ([runner, file], { skip }) => {
 				try {
 					execFileSync(runner, ["--version"], { stdio: "ignore" });
@@ -537,7 +657,7 @@ net.createConnection(1, '127.0.0.1').on('error', error => {
 			assert.match(tool.guidelines.join(" "), /offline/);
 		});
 
-		test("npm test can execute a package script without granting source writes or network", async ({
+		test("npm test can execute a package script with checkout writes but no network", async ({
 			skip,
 		}) => {
 			try {
@@ -633,7 +753,7 @@ execFileSync(binary, [], { stdio: 'inherit' });
 			});
 			const sibling = path.join(path.dirname(install), "private.txt");
 			fs.writeFileSync(sibling, "outside toolchain");
-			vi.stubEnv("PI_PROJECT_SANDBOX_TOOLCHAINS", install);
+			vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
 			const pi = extension(false, undefined, cwd);
 			const result = await pi.invoke("bash", { command: "fixture-build-tool" });
 			assert.notEqual(result.isError, true, result.content[0].text);
@@ -644,7 +764,7 @@ execFileSync(binary, [], { stdio: 'inherit' });
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 assert.throws(() => fs.writeFileSync(${JSON.stringify(executable)}, 'no'), { code: 'EPERM' });
-assert.throws(() => fs.readFileSync(${JSON.stringify(sibling)}), { code: 'EPERM' });
+assert.equal(fs.readFileSync(${JSON.stringify(sibling)}, 'utf8'), 'outside toolchain');
 console.log('toolchain remains read-only');
 `,
 			);
@@ -653,6 +773,207 @@ console.log('toolchain remains read-only');
 			});
 			assert.notEqual(probe.isError, true, probe.content[0].text);
 			assert.match(probe.content[0].text, /toolchain remains read-only/);
+		});
+
+		test("sensitive paths stay private through shell and file aliases", async () => {
+			const { cwd, outside } = checkout();
+			const pi = extension(false, undefined, cwd);
+			const files = [
+				".SSH/key",
+				"opt/homebrew/etc/service.conf",
+				"opt/homebrew/var/service/data",
+				"usr/local/etc/service.conf",
+				"usr/local/var/service/data",
+				".aws/config",
+				".azure/token",
+				".config/gcloud/token",
+				".gnupg/key",
+				".kube/config",
+				".docker/config.json",
+				".config/gh/hosts.yml",
+				"Library/Keychains/login.keychain-db",
+				"Library/Application Support/Google/Chrome/Default/Cookies",
+				"Library/Safari/History.db",
+				".pi/agent/sessions/log",
+				".env.local",
+				".git-credentials",
+			];
+			for (const [i, name] of files.entries()) {
+				const file = path.join(path.dirname(outside), name);
+				fs.mkdirSync(path.dirname(file), { recursive: true });
+				fs.writeFileSync(file, "private");
+				fs.symlinkSync(file, path.join(cwd, "alias" + i));
+				assert.equal(
+					(await pi.invoke("read", { path: "alias" + i })).isError,
+					true,
+					name,
+				);
+			}
+			fs.writeFileSync(
+				path.join(cwd, "private.cjs"),
+				`
+const fs = require("node:fs");
+const assert = require("node:assert/strict");
+for(let i=0;i<${files.length};i++)assert.throws(()=>fs.readFileSync("alias"+i), {code:"EPERM"});
+`,
+			);
+			const result = await pi.invoke("bash", { command: "node private.cjs" });
+			assert.notEqual(result.isError, true, result.content[0].text);
+		});
+
+		function outputRequest() {
+			const { cwd, outside, root } = checkout();
+			const directory = fs.realpathSync(
+				fs.mkdtempSync(path.join(path.dirname(outside), "build-")),
+			);
+			const artifact = path.join(directory, "artifact");
+			const command = "node export.cjs";
+			fs.writeFileSync(
+				path.join(cwd, "export.cjs"),
+				`
+const fs = require("node:fs");
+const assert = require("node:assert/strict");
+fs.writeFileSync(${JSON.stringify(artifact)}, "built");
+assert.throws(()=>fs.writeFileSync(${JSON.stringify(outside)}, "bad"),{code:"EPERM"});
+assert.throws(()=>fs.writeFileSync(${JSON.stringify(path.join(directory, ".env"))}, "bad"),{code:"EPERM"});
+assert.throws(()=>fs.readFileSync("../../.git/config"),{code:"EPERM"});
+require("node:net").createConnection(1,"127.0.0.1").on("error", error => assert.equal(error.code,"EPERM"));
+`,
+			);
+			return {
+				cwd,
+				root,
+				directory,
+				artifact,
+				command,
+				extraWrite: { directory, reason: "Export the packaged build" },
+			};
+		}
+
+		test("one explicit approval grants only this Bash invocation external output", async () => {
+			const { cwd, directory, artifact, command, extraWrite } = outputRequest();
+			const pi = extension(true, async () => "Allow once", cwd);
+			const result = await pi.invoke(
+				"bash",
+				{ command, extraWrite },
+				"codemode-call",
+			);
+			assert.notEqual(result.isError, true, result.content[0].text);
+			assert.equal(fs.readFileSync(artifact, "utf8"), "built");
+			assert.equal(pi.prompts.length, 1);
+			for (const field of [
+				command,
+				fs.realpathSync(cwd),
+				directory,
+				extraWrite.reason,
+			])
+				assert.ok(pi.prompts[0].message.includes(field), field);
+			assert.deepEqual(pi.prompts[0].options, ["Allow once", "Deny"]);
+			const retry = await pi.invoke("bash", { command });
+			assert.equal(retry.isError, true);
+			assert.match(retry.content[0].text, /EPERM/);
+			assert.equal(pi.prompts.length, 1);
+		});
+
+		test("output grants fail closed on denial, headless runs and explicit rules", async () => {
+			const { cwd, command, extraWrite, artifact } = outputRequest();
+			const headless = extension(false, undefined, cwd);
+			const pi = extension(true, async () => "Deny", cwd);
+			assert.match(
+				(await headless.invoke("bash", { command, extraWrite })).content[0]
+					.text,
+				/no UI/i,
+			);
+			assert.equal(
+				(await pi.invoke("bash", { command, extraWrite })).isError,
+				true,
+			);
+			assert.equal(pi.prompts.length, 1);
+			assert.match(
+				(await pi.invoke("bash", { command: "node forbidden.cjs", extraWrite }))
+					.content[0].text,
+				/deny rule/,
+			);
+			assert.equal(pi.prompts.length, 1);
+			assert.equal(fs.existsSync(artifact), false);
+		});
+
+		test("rejects broad, protected and occupied output paths before prompting", async () => {
+			const { cwd, root, command, extraWrite } = outputRequest();
+			const pi = extension(true, async () => "Allow once", cwd);
+			const hidden = path.join(path.dirname(extraWrite.directory), ".ssh");
+			fs.mkdirSync(hidden);
+			const alias = path.join(cwd, "output");
+			fs.symlinkSync(hidden, alias);
+			for (const directory of [
+				"/",
+				os.homedir(),
+				root,
+				"relative",
+				hidden,
+				alias,
+				path.dirname(hidden),
+			]) {
+				const result = await pi.invoke("bash", {
+					command,
+					extraWrite: { ...extraWrite, directory },
+				});
+				assert.equal(result.isError, true, directory);
+			}
+			assert.deepEqual(pi.prompts, []);
+		});
+
+		test.each(["revision", "deny rule", "session"])(
+			"rechecks %s before starting an approved command",
+			async (change) => {
+				const { cwd, root, command, extraWrite, artifact } = outputRequest();
+				const pi = extension(
+					true,
+					async () => {
+						if (change === "revision")
+							git(
+								root,
+								"-c",
+								"user.name=Fixture",
+								"-c",
+								"user.email=fixture@example.invalid",
+								"commit",
+								"--allow-empty",
+								"-qm",
+								"new head",
+							);
+						else if (change === "deny rule")
+							fs.writeFileSync(
+								path.join(root, ".pi", "permissions.local.json"),
+								JSON.stringify({ permissions: { deny: [`Bash(${command})`] } }),
+							);
+						else await pi.shutdown("quit");
+						return "Allow once";
+					},
+					cwd,
+				);
+				const result = await pi.invoke("bash", { command, extraWrite });
+				assert.equal(result.isError, true);
+				assert.match(result.content[0].text, /changed|deny rule/i);
+				assert.equal(fs.existsSync(artifact), false);
+			},
+		);
+
+		test("a replaced output directory invalidates a pending approval", async () => {
+			const { cwd, command, directory, extraWrite, artifact } = outputRequest();
+			const pi = extension(
+				true,
+				async () => {
+					fs.renameSync(directory, directory + "-old");
+					fs.mkdirSync(directory);
+					return "Allow once";
+				},
+				cwd,
+			);
+			const result = await pi.invoke("bash", { command, extraWrite });
+			assert.equal(result.isError, true);
+			assert.match(result.content[0].text, /changed/i);
+			assert.equal(fs.existsSync(artifact), false);
 		});
 
 		test("nested background start and restart stay sandboxed", async () => {
@@ -713,7 +1034,7 @@ console.log('toolchain remains read-only');
 			}
 		});
 
-		test("Code Mode can edit project files but cannot read or write outside via built-in path aliases", async () => {
+		test("Code Mode reads ordinary external files but edits only project files", async () => {
 			const { cwd, outside, root } = checkout();
 			const pi = extension(false, undefined, cwd);
 			const written = await pi.invoke(
@@ -726,12 +1047,18 @@ console.log('toolchain remains read-only');
 				fs.readFileSync(path.join(cwd, "source.cjs"), "utf8"),
 				"local change",
 			);
-			for (const target of [
-				`file://${outside}`,
-				"../../outside-link",
-				"../../.env",
-				"../../.pi/permissions.json",
-			]) {
+			for (const target of [`file://${outside}`, "../../outside-link"]) {
+				const read = await pi.invoke("read", { path: target }, "codemode-call");
+				assert.notEqual(read.isError, true, read.content[0].text);
+				assert.match(read.content[0].text, /outside/);
+				const write = await pi.invoke(
+					"write",
+					{ path: target, content: "changed" },
+					"codemode-call",
+				);
+				assert.equal(write.isError, true);
+			}
+			for (const target of ["../../.env", "../../.pi/permissions.json"]) {
 				const result = await pi.invoke(
 					"read",
 					{ path: target },
@@ -747,6 +1074,24 @@ console.log('toolchain remains read-only');
 				"codemode-call",
 			);
 			assert.equal(alias.isError, true);
+		});
+
+		test("destructive utilities do not gain unattended access to project files", async () => {
+			const { cwd, root } = checkout();
+			fs.writeFileSync(
+				path.join(root, ".pi", "permissions.local.json"),
+				JSON.stringify({ permissions: { allow: ["Bash(*)"] } }),
+			);
+			const pi = extension(false, undefined, cwd);
+			for (const command of [
+				"rm generated.txt",
+				"/bin/rm generated.txt",
+				"env rm generated.txt",
+				"git clean -fd",
+			]) {
+				const result = await pi.invoke("bash", { command });
+				assert.match(result.content[0].text, /no UI/i, command);
+			}
 		});
 
 		test("an unsupported shell command cannot be remembered or run headlessly", async () => {

@@ -92,21 +92,15 @@ describe.skipIf(process.platform !== "darwin")("sandbox layout", () => {
 		assert.equal(sandboxCheckout(cwd), root);
 	});
 
-	test("grants Homebrew runtime paths without granting the entire prefix", () => {
-		vi.stubEnv("PI_PROJECT_SANDBOX_TOOLCHAINS", "");
+	test("uses absolute PATH entries without granting relative tool lookup", () => {
 		const { root, cwd } = layout();
 		const directory = path.join(root, ".git");
 		fs.mkdirSync(directory);
 		reportGitPaths(root, directory);
-		const profile = sandboxLaunch("true", cwd).args[1];
-		for (const runtime of ["bin", "opt", "Cellar", "lib"])
-			assert.ok(profile.includes(`(subpath "/opt/homebrew/${runtime}")`));
-		for (const prefix of [
-			"/opt/homebrew",
-			"/opt/homebrew/etc",
-			"/opt/homebrew/var",
-		])
-			assert.ok(!profile.includes(`(subpath ${JSON.stringify(prefix)})`));
+		vi.stubEnv("PATH", ":.:relative:/usr/bin");
+		const entries = sandboxLaunch("true", cwd).env.PATH.split(":");
+		assert.ok(entries.every((entry) => path.isAbsolute(entry)));
+		assert.ok(entries.includes("/usr/bin"));
 	});
 });
 

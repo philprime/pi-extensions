@@ -261,6 +261,7 @@ export function gitInspectionPaths({
 			...["HEAD", "index", "commondir", "gitdir", "config.worktree"].map(
 				(name) => path.join(directory, name),
 			),
+			path.join(common, "info", "exclude"),
 			...["HEAD", "packed-refs", "config"].map((name) =>
 				path.join(common, name),
 			),
