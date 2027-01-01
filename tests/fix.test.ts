@@ -8,9 +8,13 @@ import {
 	createReadTool,
 	createWriteTool,
 	discoverAndLoadExtensions,
+	type ExtensionAPI,
 	type ExtensionToolContext,
+	SessionManager,
+	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, test, vi } from "vitest";
+import fixExtension from "../extensions/fix.ts";
 
 type Model = NonNullable<ExtensionToolContext["model"]>;
 type StreamFn = ExtensionToolContext["modelRegistry"]["streamSimple"];
@@ -94,13 +98,31 @@ beforeEach(async () => {
 afterEach(async () => {
 	await rm(cwd, { recursive: true, force: true });
 });
-async function setup(stream: StreamFn, verified = true, partialEdit = false) {
+async function setup(
+	stream: StreamFn,
+	verified = true,
+	partialEdit = false,
+	finishInFlightEdit?: () => Promise<void>,
+) {
 	const loaded = await discoverAndLoadExtensions([resolve(".")], cwd, cwd);
 	assert.deepEqual(loaded.errors, []);
-	const definition = loaded.extensions
+	const packaged = loaded.extensions
 		.flatMap((item) => [...item.tools.values()])
 		.find((item) => item.definition.name === "fix_pr")?.definition;
-	assert.ok(definition, "the package must expose the separate fixer");
+	assert.ok(packaged, "the package must expose the separate fixer");
+	const sessionManager = SessionManager.inMemory(cwd);
+	const definitions = new Map<string, ToolDefinition>();
+	fixExtension({
+		on() {},
+		registerTool(tool: ToolDefinition) {
+			definitions.set(tool.name, tool);
+		},
+		appendEntry(type: string, data?: unknown) {
+			sessionManager.appendCustomEntry(type, data);
+		},
+	} as unknown as ExtensionAPI);
+	const definition = definitions.get("fix_pr");
+	assert.ok(definition);
 	const tools = [
 		createReadTool(cwd),
 		createEditTool(cwd),
@@ -112,6 +134,7 @@ async function setup(stream: StreamFn, verified = true, partialEdit = false) {
 		cwd,
 		model,
 		tools,
+		sessionManager,
 		modelRegistry: { streamSimple },
 		async executeTool(
 			name: string,
@@ -132,6 +155,14 @@ async function setup(stream: StreamFn, verified = true, partialEdit = false) {
 					},
 					isError: !verified,
 				};
+			if (name === "edit" && finishInFlightEdit) {
+				await finishInFlightEdit();
+				await writeFile(join(cwd, "entry.ts"), "late edit\n");
+				return {
+					result: { content: [{ type: "text", text: "edited" }], details: {} },
+					isError: false,
+				};
+			}
 			if (name === "edit" && partialEdit) {
 				await writeFile(join(cwd, "entry.ts"), "partial mutation\n");
 				return {
@@ -167,16 +198,18 @@ async function setup(stream: StreamFn, verified = true, partialEdit = false) {
 	return {
 		forwarded,
 		streamSimple,
-		fix: (extra: Record<string, unknown> = {}) =>
+		fix: (extra: Record<string, unknown> = {}, signal?: AbortSignal) =>
 			definition.execute(
 				"fix-1",
-				{
-					request: "Restore compatibility",
-					review,
-					verifyCommand: "npm run check",
-					...extra,
-				},
-				undefined,
+				extra.action === "status"
+					? extra
+					: {
+							request: "Restore compatibility",
+							review,
+							verifyCommand: "npm run check",
+							...extra,
+						},
+				signal,
 				undefined,
 				ctx,
 			),
@@ -218,7 +251,9 @@ test("fixer uses fresh role context and permission-gated file tools plus an exac
 		}
 		return response([call("submit_fix", { outcomes })]);
 	});
-	const result = await fixer.fix();
+	const result = await fixer.fix({
+		replyThreads: [{ index: 0, threadId: "PRRT_fixture" }],
+	});
 	assert.equal(result.isError, undefined);
 	assert.equal(
 		await readFile(join(cwd, "entry.ts"), "utf8"),
@@ -236,7 +271,66 @@ test("fixer uses fresh role context and permission-gated file tools plus an exac
 		outcomes,
 		verification: "passed",
 		worktreeChanged: true,
+		replyDrafts: [
+			{
+				threadId: "PRRT_fixture",
+				resolution: "fixed",
+				body: "Restored the original value",
+			},
+		],
 	});
+});
+
+test("cancellation waits for a dispatched edit and leaves a recoverable report", async () => {
+	let start!: () => void;
+	let release!: () => void;
+	const started = new Promise<void>((resolve) => {
+		start = resolve;
+	});
+	const pendingEdit = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	const controller = new AbortController();
+	const fixer = await setup(
+		() =>
+			response([
+				call("edit", { path: "entry.ts", oldText: "2", newText: "1" }),
+			]),
+		true,
+		false,
+		async () => {
+			start();
+			await pendingEdit;
+		},
+	);
+	const fixing = fixer.fix({}, controller.signal);
+	await started;
+	controller.abort();
+	try {
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		await readFile(
+			git("rev-parse", "--path-format=absolute", "--git-path", "pi-fix.lock"),
+		);
+	} finally {
+		release();
+	}
+	const result = await fixing;
+	assert.equal(result.isError, true);
+	assert.match(
+		JSON.stringify(result.structuredContent),
+		/"status":"incomplete"/,
+	);
+	assert.match(
+		JSON.stringify(result.structuredContent),
+		/"changedPaths":\["entry.ts"\]/,
+	);
+	assert.match(
+		JSON.stringify(result.structuredContent),
+		/"verification":"not-run"/,
+	);
+	assert.equal(await readFile(join(cwd, "entry.ts"), "utf8"), "late edit\n");
+	const status = await fixer.fix({ action: "status" });
+	assert.deepEqual(status.structuredContent, result.structuredContent);
 });
 
 test("stale review and CI heads are rejected before launching the fixer", async () => {
@@ -302,19 +396,30 @@ test("fixer cannot replace verification with arbitrary shell or mutate VCS metad
 	assert.equal(git("status", "--porcelain"), "");
 });
 
-test("verification failure cannot be reported as passed", async () => {
+test("verification failure cannot produce a fixed reply draft", async () => {
 	const fixer = await setup(
 		(_model, context) =>
 			context.messages.length === 2
-				? response([call("verify", {})])
+				? response([
+						call("edit", { path: "entry.ts", oldText: "2", newText: "1" }),
+						call("verify", {}),
+					])
 				: response([call("submit_fix", { outcomes })]),
 		false,
 	);
-	const result = await fixer.fix();
-	assert.equal(
-		(result.structuredContent as { verification: string }).verification,
-		"failed",
-	);
+	const result = await fixer.fix({
+		replyThreads: [{ index: 0, threadId: "PRRT_fixture" }],
+	});
+	const report = result.structuredContent as {
+		verification: string;
+		verificationFailure?: string;
+		worktreeChanged: boolean;
+		replyDrafts?: unknown;
+	};
+	assert.equal(report.worktreeChanged, true);
+	assert.equal(report.verification, "failed");
+	assert.equal(report.verificationFailure, "not-executed");
+	assert.equal(report.replyDrafts, undefined);
 });
 
 test("edits invalidate earlier verification", async () => {

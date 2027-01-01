@@ -64,6 +64,8 @@ cat > "$GH_API_RESPONSE" <<'JSON'
       "pullRequest": {
         "number": 123,
         "url": "https://github.example/pr/123",
+        "baseRefOid": "1111111111111111111111111111111111111111",
+        "headRefOid": "2222222222222222222222222222222222222222",
         "body": "Description of the proposed change.",
         "reviewDecision": "CHANGES_REQUESTED",
         "isDraft": false,
@@ -124,7 +126,7 @@ cat > "$GH_API_RESPONSE" <<'JSON'
         "comments": {
           "nodes": [
             {
-              "body": "l: optional cleanup",
+              "body": "**Low: Optional cleanup**",
               "url": "https://github.example/comment/3",
               "author": {"login": "author"}
             },
@@ -132,6 +134,10 @@ cat > "$GH_API_RESPONSE" <<'JSON'
               "body": "Coverage report",
               "url": "https://github.example/comment/4",
               "author": {"login": "codecov"}
+            },
+            {
+              "body": "**High: Fix the boundary**",
+              "author": {"login": "reviewer"}
             }
           ]
         }
@@ -143,7 +149,8 @@ JSON
 
 fetch_output="$tmp_dir/fetch-output.json"
 "$scripts_dir/fetch-pr-feedback.sh" --pr 123 > "$fetch_output"
-assert_jq '.summary == {"high":1,"medium":1,"low":1,"bot_comments":1,"resolved":1,"review_bot_feedback":1,"needs_attention":2}' "$fetch_output"
+assert_jq '.summary == {"high":2,"medium":1,"low":1,"bot_comments":1,"resolved":1,"reported_fixed":0,"review_bot_feedback":1,"needs_attention":3}' "$fetch_output"
+assert_jq '.pr.base_sha == "1111111111111111111111111111111111111111" and .pr.head_sha == "2222222222222222222222222222222222222222"' "$fetch_output"
 assert_jq '.feedback.medium[0] | .thread_id == "PRRT_medium" and .review_bot == true' "$fetch_output"
 assert_jq '.feedback.low[0].self_authored == true' "$fetch_output"
 grep -q 'api graphql' "$GH_CALL_LOG"
@@ -161,7 +168,7 @@ jq '
 ' "$GH_API_RESPONSE" > "$GH_API_RESPONSES_DIR/1.json"
 cat > "$GH_API_RESPONSES_DIR/2.json" <<'JSON'
 {
-  "data": {"repository":{"pullRequest":{"reviewThreads":{
+  "data": {"repository":{"pullRequest":{"baseRefOid":"1111111111111111111111111111111111111111","headRefOid":"2222222222222222222222222222222222222222","reviewThreads":{
     "pageInfo":{"hasNextPage":false,"endCursor":null},
     "nodes":[{
       "id":"PRRT_later",
@@ -189,6 +196,49 @@ assert_jq '[.feedback.medium[0].replies[].body] == ["Only the empty case needs t
 grep -q 'reviewThreadsCursor=threads-2' "$GH_CALL_LOG"
 grep -q 'threadId=PRRT_medium' "$GH_CALL_LOG"
 grep -q 'cursor=replies-2' "$GH_CALL_LOG"
+
+jq '.data.repository.pullRequest.headRefOid = "3333333333333333333333333333333333333333"' "$GH_API_RESPONSES_DIR/2.json" > "$tmp_dir/stale-page.json"
+mv "$tmp_dir/stale-page.json" "$GH_API_RESPONSES_DIR/2.json"
+printf '0\n' > "$GH_API_CALL_COUNT_FILE"
+if "$scripts_dir/fetch-pr-feedback.sh" --pr 123 > "$fetch_output" 2> "$tmp_dir/fetch-error"; then
+  printf 'Feedback pages from different revisions unexpectedly succeeded\n' >&2
+  exit 1
+fi
+grep -q 'PR revision changed' "$tmp_dir/fetch-error"
+
+repo="$tmp_dir/driver-repo"
+git init --quiet "$repo"
+mkdir -p "$repo/src"
+printf 'Fixed\n' > "$repo/src/example.ts"
+git -C "$repo" add src/example.ts
+fixture_commit() {
+  git -C "$repo" -c user.name=Fixture -c user.email=fixture@example.test -c core.hooksPath=/dev/null -c commit.gpgSign=false commit --quiet -m fixture
+}
+fixture_commit
+fix_sha=$(git -C "$repo" rev-parse HEAD)
+printf 'Later CI change\n' > "$repo/build.txt"
+git -C "$repo" add build.txt
+fixture_commit
+head_sha=$(git -C "$repo" rev-parse HEAD)
+reported="$tmp_dir/reported.json"
+jq --arg head "$head_sha" --arg commit "$fix_sha" '
+  .data.repository.pullRequest.headRefOid = $head
+  | .data.repository.pullRequest.reviewThreads.nodes[0].comments.nodes += [{body:("Fixed in `" + $commit[0:7] + "`."),author:{login:"author"}}]
+' "$GH_API_RESPONSE" > "$reported"
+(cd "$repo" && GH_API_RESPONSE="$reported" GH_API_RESPONSES_DIR="$tmp_dir/no-pages" "$scripts_dir/fetch-pr-feedback.sh" --pr 123) > "$fetch_output"
+assert_jq '.summary.reported_fixed == 1 and .summary.needs_attention == 2' "$fetch_output"
+assert_jq '.feedback.reported_fixed[0] | .thread_id == "PRRT_medium" and (.reported_fixed_commit | length == 40)' "$fetch_output"
+
+jq '.data.repository.pullRequest.reviewThreads.nodes[0].comments.nodes += [{body:"Still reproduces on this revision.",author:{login:"reviewer"}}]' "$reported" > "$tmp_dir/followup.json"
+(cd "$repo" && GH_API_RESPONSE="$tmp_dir/followup.json" GH_API_RESPONSES_DIR="$tmp_dir/no-pages" "$scripts_dir/fetch-pr-feedback.sh" --pr 123) > "$fetch_output"
+assert_jq '.summary.reported_fixed == 0 and .feedback.medium[0].thread_id == "PRRT_medium"' "$fetch_output"
+
+printf 'Further source change\n' > "$repo/src/example.ts"
+git -C "$repo" add src/example.ts
+fixture_commit
+jq --arg head "$(git -C "$repo" rev-parse HEAD)" '.data.repository.pullRequest.headRefOid = $head' "$reported" > "$tmp_dir/changed.json"
+(cd "$repo" && GH_API_RESPONSE="$tmp_dir/changed.json" GH_API_RESPONSES_DIR="$tmp_dir/no-pages" "$scripts_dir/fetch-pr-feedback.sh" --pr 123) > "$fetch_output"
+assert_jq '.summary.reported_fixed == 0 and .feedback.medium[0].thread_id == "PRRT_medium"' "$fetch_output"
 
 : > "$GH_CALL_LOG"
 if "$scripts_dir/fetch-pr-feedback.sh" --pr @review > "$fetch_output" 2> "$tmp_dir/fetch-error"; then

@@ -1,25 +1,27 @@
 ---
 name: fix-pr
-description: Use when asked to "fix the PR", address its review feedback, or repair current-head CI failures. Make local fixes with a permission-gated fixer without performing an independent review.
+description: Drive the response to an existing PR review when asked to fix the PR, address feedback, or repair current-head CI. Gather evidence, apply and verify scoped fixes, and prepare useful replies. Does not independently review or automatically publish.
 ---
 
-# Fix PR
+# Drive a PR review round
 
-A review request does not authorize implementation. Fix the current PR once and report the result. Do not start a push-and-poll loop.
+The driver proposes changes. When asked to fix them, pick up the review where it stands instead of asking the user to collect feedback or decide routine implementation details. Use `pr-writer` for an initial proposal. Independent review belongs to the reviewer.
 
-1. Identify the PR and confirm the local checkout matches its GitHub head. Read the PR description, reviews, discussion, and full thread replies before acting. From the target checkout, invoke the bundled read-only script directly by its absolute path as `<skill>/scripts/fetch-pr-feedback.sh --pr NUMBER`, then inspect `gh pr checks NUMBER --json name,bucket,state,description,workflow,link`. Pending checks can exit with status 8. Interpret the JSON instead of treating that as a command error.
-2. Prioritize substantiated high- and medium-priority feedback, including bot findings. Consider later replies and distinguish the PR author's requests from context. Do not redo a fix because its thread is still open. Ask before addressing low-priority suggestions. If feedback needs a fix, do not diagnose CI failures on the revision that the fix will replace. Otherwise, check that each failing run matches the PR head and read the actionable job logs with `gh kit workflows logs --job JOB_ID`.
-3. Give `fix_pr` the original request, a completed revision-pinned review payload containing the existing actionable findings, any current-head CI evidence, and the exact authorized verification command. For CI-only repairs, pass an empty findings array with the current base and head. Do not start an independent review just to populate the payload. Stop for stale evidence, a dirty checkout, or a competing fixer. The child can inspect and edit files and request the exact verification command through the parent's permission gate. It has no general shell or MCP access. Verification runs project code and is not sandboxed.
-4. Report fixed, declined, or blocked outcomes and actual verification results. Escalate ambiguous feedback, repeated failures, and infrastructure problems. A new committed revision requires a fresh review if independent review is requested. Uncommitted fixes are not the old reviewed revision.
-5. The fixer leaves changes local. Commit or push only when separately authorized. Do not change draft status, approve, or merge.
+1. Identify the PR and confirm the local checkout matches its GitHub head. Read the PR description, discussion, reviews, and full thread replies. From the target checkout invoke `<skill>/scripts/fetch-pr-feedback.sh --pr NUMBER` and `gh pr checks NUMBER --json name,bucket,state,description,workflow,link`. Use the feedback payload's base and head SHAs. Pending checks are not failures. If the branch changes, refresh the evidence before fixing.
+2. Select substantiated feedback in the requested scope. Incorporate clarifications, defer optional suggestions when they are not needed, and ask only when the fix would change scope or needs a decision. A thread in `reported_fixed` has a reply citing a reachable commit and an unchanged commented path. Don't redo it just because it is open. If actionable feedback requires a new revision, don't chase CI failures on the revision it will replace. Otherwise, check the failing run's head and use `gh kit workflows logs --job JOB_ID` for actionable current-head failures.
+3. Pass the original request, revision-pinned findings or CI evidence, and the exact verification command to `fix_pr`. Associate inline findings with their GitHub thread IDs using `replyThreads` entries `{index, threadId}`. For a CI-only fix, pass an empty findings array and current-head CI evidence. Verification uses the same permission gate and execution policy as other Bash calls. A blocked check is not a test failure and does not authorize an unsandboxed retry.
+4. Review the fixer's outcomes and actual verification result. If interrupted, call `fix_pr` with `{action: "status"}` to recover the last report in this session. Compare its head and changed paths with the worktree before continuing. Preserve partial edits. Don't reset them to satisfy the clean-checkout gate or rerun a completed fix. For blocked or ambiguous findings state the specific decision or capability needed.
+5. Report what changed, what was verified, and what remains. Keep implementation local unless commit and push are authorized. Do not start a push-and-poll loop or automatically approve, merge, or change draft status.
 
-## GitHub replies and thread resolution
+## Reply to the reviewer
 
-Get explicit confirmation immediately before posting replies or resolving threads. Reply only when useful. Resolve only threads the user explicitly asked to resolve. Batch authorized operations in one invocation of the bundled script. Use verified `PRRT_...` thread IDs and put each reply in a file. Never run reply wrappers concurrently.
+Use `replyDrafts` to prepare concise explanations for fixed or declined findings. A draft reflects a local outcome, not a published revision. For a fixed item, verify the pushed commit and identify it in the reply, for example ``Fixed in `abc1234`.`` followed by what changed. Do not claim a blocked or unverified fix was completed.
+
+Get explicit confirmation for the whole publication batch immediately before posting. Do not request separate approval per reply. Resolve only the threads the user explicitly asked to resolve. Use verified `PRRT_...` IDs, write each reply to a file, and invoke the bundled script once with all authorized operations:
 
 ```bash
 <skill>/scripts/reply-to-feedback.sh --reply THREAD_ID BODY_FILE
 <skill>/scripts/reply-to-feedback.sh --resolve THREAD_ID
 ```
 
-Substitute the absolute skill directory for `<skill>`. If a wrapper fails, inspect stderr and stop rather than falling back to unrestricted GitHub API calls.
+Substitute the absolute skill directory for `<skill>`. Never run reply wrappers concurrently. If a wrapper fails, inspect stderr and stop rather than falling back to unrestricted GitHub API calls.

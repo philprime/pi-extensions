@@ -54,6 +54,7 @@ function writePiPermissions(
 function createHandlers(): Map<string, ToolCallHandler> {
 	const handlers = new Map<string, ToolCallHandler>();
 	permissionsExtension({
+		registerTool() {},
 		on(eventName: string, callback: ToolCallHandler) {
 			handlers.set(eventName, callback);
 		},
@@ -130,6 +131,23 @@ afterEach(() => {
 	for (const directory of temporaryDirectories.splice(0)) {
 		fs.rmSync(directory, { recursive: true, force: true });
 	}
+});
+
+test("the sandbox permits the fixer coordinator without allowing unconfined tools", async () => {
+	vi.mocked(projectSandboxEnabled).mockReturnValue(true);
+	const cwd = createEmptyProject();
+	const allowed = await invokeTool({ toolName: "fix_pr" }, cwd);
+	assert.equal(allowed.result, undefined);
+	const blocked = await invokeTool(
+		{ toolName: "unconfined_shell", parentToolCallId: "fixer" },
+		cwd,
+	);
+	assert.match(
+		JSON.stringify(blocked.result),
+		/not available in project sandbox mode/,
+	);
+	assert.deepEqual(allowed.selectCalls, []);
+	assert.deepEqual(blocked.selectCalls, []);
 });
 
 test("session approval can use an exact rule without persisting it", async () => {
