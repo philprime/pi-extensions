@@ -260,13 +260,7 @@ export const DEFAULT_ALLOW_RULES: string[] = [
 // as `git *` or `gh *` matches. These either publish information or destroy
 // data. Blocked commands still prompt for explicit approval.
 const BLOCKED_FIRST_WORDS = new Set(["rm", "rmdir", "shred"]);
-const BLOCKED_GIT_SUBCOMMANDS = new Set([
-	"commit",
-	"push",
-	"reset",
-	"clean",
-	"rm",
-]);
+const BLOCKED_GIT_SUBCOMMANDS = new Set(["push", "reset", "clean", "rm"]);
 const BLOCKED_GH_ACTIONS = new Set([
 	"create",
 	"merge",
@@ -2203,9 +2197,11 @@ function isReadOnlyGitShortHelpCommand(words: string[]): boolean {
 }
 
 const GIT_METADATA_INSPECTION_COMMANDS = new Set([
+	"cat-file",
 	"check-ref-format",
 	"check-attr",
 	"count-objects",
+	"mv",
 	"name-rev",
 ]);
 
@@ -2222,6 +2218,30 @@ function isReadOnlyGitMetadataCommand(command: string): boolean {
 	const options = separator === -1 ? args : args.slice(0, separator);
 
 	switch (subcommand) {
+		case "cat-file":
+			return hasOnlyInspectionOptions(
+				args.map((word) =>
+					word.replace(/^(--batch(?:-check|-command)?)=.+$/, "$1"),
+				),
+				[
+					"-e",
+					"-p",
+					"-t",
+					"-s",
+					"-Z",
+					"--",
+					"--use-mailmap",
+					"--no-use-mailmap",
+					"--mailmap",
+					"--no-mailmap",
+					"--batch",
+					"--batch-check",
+					"--batch-command",
+					"--buffer",
+					"--follow-symlinks",
+				],
+				{},
+			);
 		case "check-ref-format":
 			return hasOnlyInspectionOptions(
 				args,
@@ -2248,6 +2268,17 @@ function isReadOnlyGitMetadataCommand(command: string): boolean {
 					/^-[vH]+$/.test(word) ||
 					["--verbose", "--human-readable"].includes(word),
 			);
+		case "mv": {
+			const flags = options.filter((word) => word.startsWith("-"));
+			return (
+				flags.every(
+					(word) =>
+						word === "--dry-run" ||
+						word === "--verbose" ||
+						/^-[vnk]+$/.test(word),
+				) && flags.some((word) => word === "--dry-run" || /^-[^-]*n/.test(word))
+			);
+		}
 		case "name-rev":
 			return hasOnlyInspectionOptions(
 				options,
