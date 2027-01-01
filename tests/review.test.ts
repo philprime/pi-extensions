@@ -182,6 +182,7 @@ test("reviewer uses a fresh inspection-only context and returns findings pinned 
 						line: 1,
 						problem: "The exported value changes",
 						evidence: "Consumers previously received 1 and now receive 2.",
+						proposal: "Keep the existing export stable.",
 					},
 				],
 			}),
@@ -200,6 +201,7 @@ test("reviewer uses a fresh inspection-only context and returns findings pinned 
 				line: 1,
 				problem: "The exported value changes",
 				evidence: "Consumers previously received 1 and now receive 2.",
+				proposal: "Keep the existing export stable.",
 			},
 		],
 	});
@@ -308,6 +310,7 @@ test("finding citations must refer to a real line in the reviewed commit", async
 							line: 999,
 							problem: "Invalid",
 							evidence: "Invalid citation",
+							proposal: "Keep the existing export stable.",
 						},
 					],
 				}),
@@ -321,6 +324,170 @@ test("finding citations must refer to a real line in the reviewed commit", async
 		);
 	});
 	assert.equal((await reviewer.review()).isError, true);
+});
+
+test("agreement with a finding does not authorize implementation", async () => {
+	const reviewer = await setup(() =>
+		response([call("submit_review", { findings: [] })]),
+	);
+	assert.match(
+		reviewer.tool.promptGuidelines?.join(" ") ?? "",
+		/agreement with a finding.*does not authorize implementation/i,
+	);
+});
+
+test("follow-up ties addressed and still-open feedback to the previous head", async () => {
+	const previousHead = head;
+	await writeFile(join(cwd, "entry.ts"), "export const value = 3;\n");
+	head = commit("Revised change");
+	const findings = [
+		{
+			severity: "medium",
+			path: "entry.ts",
+			line: 1,
+			problem: "Existing clients expect the original value.",
+			evidence: "The new head still sets a different value.",
+			proposal: "Keep the existing export stable.",
+		},
+	];
+	const followUp: ToolCall["arguments"]["followUp"] = [
+		{ id: "fixed", status: "addressed", evidence: "No longer outputs 2." },
+		{
+			id: "open",
+			status: "still-open",
+			evidence: "Still different.",
+			findingIndex: 0,
+		},
+	];
+	const reviewer = await setup((_model, context) => {
+		if (context.messages.length === 2) {
+			assert.match(
+				JSON.stringify(context.messages[1]),
+				/previously published/i,
+			);
+			return response([call("diff", { sincePrevious: true })]);
+		}
+		assert.match(
+			JSON.stringify(context.messages.at(-1)),
+			/-export const value = 2/,
+		);
+		return response([call("submit_review", { findings, followUp })]);
+	});
+	const result = await reviewer.review({
+		previous: {
+			head: previousHead,
+			threads: [
+				{ id: "fixed", problem: "Do not return 2." },
+				{ id: "open", problem: "Preserve the old export." },
+			],
+		},
+	});
+	assert.deepEqual(result.structuredContent, {
+		status: "completed",
+		baseSha: base,
+		headSha: head,
+		findings,
+		previousHeadSha: previousHead,
+		followUp,
+	});
+	assert.ok(reviewer.tool.outputSchema);
+	Value.Assert(reviewer.tool.outputSchema, result.structuredContent);
+});
+
+test("follow-up cannot silently omit a previously published thread", async () => {
+	const reviewer = await setup(() =>
+		response([call("submit_review", { findings: [], followUp: [] })]),
+	);
+	const result = await reviewer.review({
+		maxRequests: 1,
+		previous: {
+			head: base,
+			threads: [{ id: "open", problem: "Check this again." }],
+		},
+	});
+	assert.equal(result.isError, true);
+});
+
+test("draft batches new inline findings and falls back to the body for missing anchors", async () => {
+	const note = {
+		severity: "medium",
+		path: "entry.ts",
+		line: 2,
+		problem: "New behavior",
+		evidence: "Observable regression",
+		proposal: "Keep it stable.",
+	};
+	const findings = [
+		note,
+		{
+			...note,
+			side: "base",
+			path: "old.ts",
+			line: 2,
+			problem: "Removed behavior",
+		},
+		{ ...note, line: 40, problem: "Outside GitHub hunk" },
+		{ ...note, line: 3, problem: "Already in a thread" },
+	];
+	await writeFile(
+		join(cwd, "review.json"),
+		JSON.stringify({
+			status: "completed",
+			baseSha: base,
+			headSha: head,
+			findings,
+			followUp: [
+				{
+					id: "original-thread",
+					status: "still-open",
+					evidence: "Unchanged.",
+					findingIndex: 3,
+				},
+			],
+		}),
+	);
+	await writeFile(
+		join(cwd, "files.json"),
+		JSON.stringify([
+			[
+				{
+					filename: "entry.ts",
+					previous_filename: "old.ts",
+					patch: "@@ -1,3 +1,3 @@\n context\n-old\n+new\n tail",
+				},
+			],
+		]),
+	);
+	const draft = JSON.parse(
+		execFileSync(
+			process.execPath,
+			[
+				resolve("skills/review-pr/scripts/prepare-review.mjs"),
+				join(cwd, "review.json"),
+				join(cwd, "files.json"),
+			],
+			{ encoding: "utf8" },
+		),
+	);
+	assert.equal(draft.commit_id, head);
+	assert.equal(draft.event, "COMMENT");
+	assert.deepEqual(
+		draft.comments.map(
+			({ path, line, side }: { path: string; line: number; side: string }) => ({
+				path,
+				line,
+				side,
+			}),
+		),
+		[
+			{ path: "entry.ts", line: 2, side: "RIGHT" },
+			{ path: "entry.ts", line: 2, side: "LEFT" },
+		],
+	);
+	assert.match(draft.comments[0].body, /Keep it stable/);
+	assert.match(draft.body, /Outside GitHub hunk/);
+	assert.match(draft.body, /original-thread/);
+	assert.doesNotMatch(JSON.stringify(draft), /Already in a thread/);
 });
 
 test("reviewer stops after its bounded request budget", async () => {
