@@ -252,19 +252,20 @@ export function createOpenAISearchBackend(
 
 export function createCurlFetchBackend(
 	exec: ExtensionAPI["exec"],
+	restricted = false,
 ): WebBackends["fetch"] {
 	return async (url, signal) => {
 		const result = await exec(
-			"curl",
+			restricted ? "/usr/bin/curl" : "curl",
 			[
 				"--disable",
 				"--silent",
 				"--show-error",
 				"--fail",
-				"--location",
+				...(restricted ? ["--noproxy", "*"] : ["--location"]),
 				"--globoff",
 				"--proto",
-				"=http,https",
+				restricted ? "=https" : "=http,https",
 				"--proto-redir",
 				"=http,https",
 				"--max-redirs",

@@ -19,7 +19,11 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import permissionsExtension from "../extensions/permissions.ts";
-import { projectSandboxEnabled } from "../extensions/project-sandbox.ts";
+import {
+	checkoutIdentity,
+	githubOrigin,
+	projectSandboxEnabled,
+} from "../extensions/project-sandbox.ts";
 import runExtension from "../extensions/run.ts";
 
 vi.mock("../extensions/project-sandbox.ts", { spy: true });
@@ -85,7 +89,17 @@ function extension(
 			},
 		},
 	} as unknown as ExtensionCommandContext;
+	const exec = vi.fn<ExtensionAPI["exec"]>().mockResolvedValue({
+		stdout: "host fixture output",
+		stderr: "",
+		code: 0,
+		killed: false,
+		truncated: false,
+	});
 	const api = {
+		exec(command, args, options) {
+			return exec(command, args, options);
+		},
 		sendMessage(message, options) {
 			assert.ok(live, "must not deliver through a retired extension runtime");
 			messages.push({ message, options });
@@ -116,6 +130,7 @@ function extension(
 		),
 	);
 	const instance = {
+		exec,
 		notifications,
 		messages,
 		session,
@@ -220,6 +235,450 @@ afterEach(async () => {
 	} finally {
 		vi.unstubAllEnvs();
 	}
+});
+
+describe("host command requests", () => {
+	const request = {
+		command: "git push -u origin feature",
+		reason: "Publish the approved changes",
+	};
+	let cwd: string;
+	let bin: string;
+	beforeEach(() => {
+		vi.mocked(projectSandboxEnabled).mockReturnValue(true);
+		cwd = fs.realpathSync(
+			fs.mkdtempSync(path.join(os.tmpdir(), "host-request-")),
+		);
+		temporaryDirectories.push(cwd);
+		bin = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "host-bin-")));
+		temporaryDirectories.push(bin);
+		for (const name of ["git", "gh"])
+			fs.writeFileSync(path.join(bin, name), "fixture", { mode: 0o700 });
+		vi.stubEnv("PATH", bin);
+		vi.stubEnv("PI_CODING_AGENT_DIR", bin);
+		vi.stubEnv("GH_HOST", undefined);
+	});
+	afterEach(() => {
+		vi.mocked(checkoutIdentity).mockReset();
+		vi.mocked(githubOrigin)?.mockReset();
+	});
+	function policy(settings: object) {
+		fs.writeFileSync(
+			path.join(bin, "execution-policy.json"),
+			JSON.stringify(settings),
+		);
+	}
+	test("trusted policy permits scoped reads without permitting writes or unrelated repositories", async () => {
+		identity();
+		policy({
+			github: { executable: path.join(bin, "gh"), repositories: ["org/repo"] },
+			rules: [
+				{ prefix: ["gh"], decision: "allow" },
+				{ prefix: ["gh", "pr", "checks"], decision: "prompt" },
+				{ prefix: ["gh", "pr", "merge"], decision: "forbidden" },
+			],
+		});
+		const pi = extension(true, async () => "Deny", cwd);
+		const run = (command: string) =>
+			pi.invoke("request_host_command", { command, reason: "check" });
+		assert.notEqual((await run("gh pr list -R org/repo")).isError, true);
+		assert.equal(pi.prompts.length, 0);
+		assert.match(
+			(await run("gh pr merge 1 -R org/repo")).content[0].text,
+			/forbidden/i,
+		);
+		assert.equal(pi.prompts.length, 0);
+		for (const command of [
+			"gh pr create -R org/repo",
+			"gh pr list -R other/repo",
+			"gh pr checks 1 -R org/repo",
+			"gh pr list --web -R org/repo",
+		])
+			assert.equal((await run(command)).isError, true);
+		assert.equal(pi.prompts.length, 4);
+		assert.equal(pi.exec.mock.calls.length, 1);
+	});
+	test("bare GitHub reads pin origin and never silently follow a changed remote", async () => {
+		identity();
+		vi.mocked(githubOrigin).mockReturnValue("org/repo");
+		policy({
+			github: { executable: path.join(bin, "gh"), repositories: ["org/repo"] },
+		});
+		const pi = extension(true, async () => "Deny", cwd);
+		const run = () =>
+			pi.invoke("request_host_command", { ...request, command: "gh pr list" });
+		assert.notEqual((await run()).isError, true);
+		assert.deepEqual(pi.exec.mock.calls[0][1], [
+			"pr",
+			"list",
+			"-R",
+			"org/repo",
+		]);
+		vi.mocked(githubOrigin).mockReturnValue("other/repo");
+		assert.equal((await run()).isError, true);
+		assert.equal(pi.exec.mock.calls.length, 1);
+	});
+	test("read-only profile and invalid policy fail closed before host approval", async () => {
+		identity();
+		const pi = extension(true, async () => "Run on host once", cwd);
+		for (const settings of [
+			{ profile: "read-only" },
+			{ profile: "oops" },
+			{ unexpected: true },
+		]) {
+			policy(settings);
+			assert.equal(
+				(await pi.invoke("request_host_command", request)).isError,
+				true,
+			);
+		}
+		assert.equal(pi.prompts.length, 0);
+		assert.equal(pi.exec.mock.calls.length, 0);
+	});
+	test("Jev reviews only scoped reads, not publication, with user fallback on uncertainty", async () => {
+		identity();
+		policy({
+			reviewer: "jev",
+			github: { executable: path.join(bin, "gh"), repositories: ["org/repo"] },
+		});
+		const pi = extension(true, async () => "Deny", cwd);
+		const classify = vi
+			.fn()
+			.mockResolvedValueOnce({
+				stopReason: "stop",
+				answers: { risk: { type: "choice", probabilities: { low: 0.999 } } },
+			})
+			.mockRejectedValueOnce(new Error("offline"));
+		Object.assign(pi.ctx, {
+			modelRegistry: { getModelOfType: () => ({}), classify },
+		});
+		const run = (command: string) =>
+			pi.invoke("request_host_command", { command, reason: "private reason" });
+		assert.notEqual((await run("gh pr list -R org/repo")).isError, true);
+		assert.equal((await run("gh pr view 12 -R org/repo")).isError, true);
+		assert.equal((await run("gh pr create -R org/repo")).isError, true);
+		assert.equal(classify.mock.calls.length, 2);
+		assert.doesNotMatch(
+			JSON.stringify(classify.mock.calls),
+			/private reason|org\/repo/,
+		);
+		assert.equal(pi.prompts.length, 2);
+		assert.equal(pi.exec.mock.calls.length, 1);
+	});
+	function identity(head = "a".repeat(40)) {
+		const dir = { directory: cwd, device: 1n, inode: 2n };
+		vi.mocked(checkoutIdentity).mockReturnValue({
+			head,
+			working: dir,
+			checkout: dir,
+		});
+	}
+	test("user runs exactly one literal command per decision", async () => {
+		identity();
+		const pi = extension(true, async () => "Run on host once", cwd);
+		const original = { ...request };
+		const result = await pi.invoke("request_host_command", original);
+		assert.notEqual(result.isError, true, result.content[0].text);
+		assert.match(result.content[0].text, /host fixture output/);
+		assert.equal(pi.exec.mock.calls.length, 1);
+		const [program, args, options] = pi.exec.mock.calls[0];
+		assert.equal(path.basename(program), "git");
+		assert.deepEqual(args, ["push", "-u", "origin", "feature"]);
+		assert.equal(options?.cwd, cwd);
+		assert.deepEqual(pi.prompts[0].options, [
+			"Run on host once",
+			"Deny",
+			"Show details",
+		]);
+		assert.ok(!pi.prompts[0].message.includes(cwd));
+		assert.ok(!pi.prompts[0].message.includes(program));
+		assert.ok(!pi.prompts[0].message.includes("a".repeat(40)));
+		for (const value of [
+			request.command,
+			request.reason,
+			path.basename(cwd),
+			"credentials",
+			"network",
+			"model",
+		])
+			assert.ok(pi.prompts[0].message.includes(value));
+		await pi.invoke("request_host_command", {
+			...request,
+			command: "gh pr create --title 'Quoted title'",
+		});
+		assert.equal(pi.prompts.length, 2);
+		assert.deepEqual(pi.exec.mock.calls[1][1], [
+			"pr",
+			"create",
+			"--title",
+			"Quoted title",
+		]);
+	});
+	test("read-only profile blocks agent edits and extra output requests before execution", async () => {
+		identity();
+		policy({ profile: "read-only" });
+		const pi = extension(true, async () => "Allow once", cwd);
+		for (const name of ["edit", "write"]) {
+			const result = await pi.invoke(name, {
+				path: "target",
+				content: "changed",
+			});
+			assert.match(result.content[0].text, /read-only profile/i);
+		}
+		assert.equal(pi.prompts.length, 0);
+	});
+	test("policy changes invalidate a pending user decision", async () => {
+		identity();
+		const pi = extension(
+			true,
+			async () => {
+				policy({ rules: [{ prefix: ["git", "push"], decision: "forbidden" }] });
+				return "Run on host once";
+			},
+			cwd,
+		);
+		const result = await pi.invoke("request_host_command", request);
+		assert.match(result.content[0].text, /forbidden/);
+		assert.equal(pi.exec.mock.calls.length, 0);
+	});
+	test("showing host details never authorizes a command", async () => {
+		identity();
+		const replies = ["Show details", "Hide details", "Deny"];
+		const pi = extension(true, async () => replies.shift() ?? "Deny", cwd);
+		await pi.invoke("request_host_command", request);
+		assert.equal(pi.exec.mock.calls.length, 0);
+		assert.equal(pi.prompts.length, 3);
+		for (const value of [cwd, path.join(bin, "git"), "a".repeat(40)])
+			assert.ok(pi.prompts[1].message.includes(value));
+		assert.equal(pi.prompts[1].options[0], "Run on host once");
+		assert.equal(pi.prompts[2].message, pi.prompts[0].message);
+	});
+	test("host requests never run headlessly, on denial, or after a session or revision change", async () => {
+		for (const scenario of [
+			"no UI",
+			"deny",
+			"session",
+			"revision",
+			"executable",
+			"cancel",
+		]) {
+			identity();
+			const controller = new AbortController();
+			const pi = extension(
+				scenario !== "no UI",
+				async () => {
+					if (scenario === "session") await pi.shutdown("quit");
+					if (scenario === "revision") identity("b".repeat(40));
+					if (scenario === "executable")
+						fs.renameSync(path.join(bin, "gh"), path.join(bin, "git"));
+					if (scenario === "cancel") controller.abort();
+					return scenario === "deny" ? "Deny" : "Run on host once";
+				},
+				cwd,
+			);
+			const result = await pi.invoke(
+				"request_host_command",
+				request,
+				undefined,
+				controller.signal,
+			);
+			assert.equal(result.isError, true, scenario);
+			assert.equal(pi.prompts.length, scenario === "no UI" ? 0 : 1, scenario);
+			assert.equal(pi.exec.mock.calls.length, 0);
+		}
+	});
+	const batch = {
+		...request,
+		thenCommands: [
+			"gh pr create -R org/repo --draft --title 'New layer'",
+			"gh stack link 21 22 @created-pr",
+		],
+	};
+	const ok = {
+		code: 0,
+		killed: false,
+		truncated: false,
+		stdout: "done",
+		stderr: "",
+	};
+	test("one decision covers the exact stack and inserts only a validated PR URL", async () => {
+		identity();
+		const pi = extension(true, async () => "Run batch once", cwd);
+		const url = "https://github.com/org/repo/pull/23";
+		pi.exec
+			.mockResolvedValueOnce(ok)
+			.mockResolvedValueOnce({ ...ok, stdout: url + "\n" });
+		const result = await pi.invoke("request_host_command", batch);
+		assert.notEqual(result.isError, true, result.content[0].text);
+		assert.equal(pi.prompts.length, 1);
+		for (const line of [batch.command, ...batch.thenCommands])
+			assert.ok(pi.prompts[0].message.includes(line));
+		assert.deepEqual(
+			pi.exec.mock.calls.map((call) => call[1]),
+			[
+				["push", "-u", "origin", "feature"],
+				["pr", "create", "-R", "org/repo", "--draft", "--title", "New layer"],
+				["stack", "link", "21", "22", url],
+			],
+		);
+		assert.match(result.content[0].text, /pull\/23/);
+	});
+	test("preflights the entire batch and stops on a failed or stale step", async () => {
+		for (const scenario of [
+			"syntax",
+			"failed",
+			"changed",
+			"url",
+			"injected",
+			"denied",
+		]) {
+			identity();
+			const pi = extension(
+				true,
+				async () => (scenario === "denied" ? "Deny" : "Run batch once"),
+				cwd,
+			);
+			pi.exec
+				.mockImplementationOnce(async () => {
+					if (scenario === "changed") identity("b".repeat(40));
+					return scenario === "failed"
+						? { ...ok, code: 1, stderr: "push rejected" }
+						: ok;
+				})
+				.mockResolvedValueOnce({
+					...ok,
+					stdout:
+						scenario === "url"
+							? "https://github.com/org/other/pull/23"
+							: "https://github.com/org/repo/pull/23 --open",
+				});
+			const result = await pi.invoke(
+				"request_host_command",
+				scenario === "syntax"
+					? { ...batch, thenCommands: ["git status && gh pr create"] }
+					: batch,
+			);
+			assert.equal(result.isError, true, scenario);
+			assert.equal(
+				pi.exec.mock.calls.length,
+				["syntax", "denied"].includes(scenario)
+					? 0
+					: ["url", "injected"].includes(scenario)
+						? 2
+						: 1,
+				scenario,
+			);
+			if (scenario === "syntax") assert.equal(pi.prompts.length, 0);
+			if (scenario === "failed")
+				assert.match(result.content[0].text, /push rejected/);
+		}
+	});
+	test("individual review can stop the remaining batch", async () => {
+		identity();
+		const answers = ["Review individually", "Run on host once", "Deny"];
+		const pi = extension(true, async () => answers.shift() ?? "Deny", cwd);
+		const result = await pi.invoke("request_host_command", batch);
+		assert.equal(result.isError, true);
+		assert.equal(pi.exec.mock.calls.length, 1);
+		assert.equal(pi.prompts[0].options[0], "Deny");
+		assert.equal(pi.prompts[1].options[0], "Run on host once");
+		assert.match(result.content[0].text, /host fixture output/);
+	});
+	test("concurrent GitHub reads share a grant but writes, other repositories and unsafe flags cannot", async () => {
+		identity();
+		const grant = "Allow GitHub reads for org/repo this session";
+		let choice = grant;
+		const pi = extension(true, async () => choice, cwd);
+		const run = (command: string) =>
+			pi.invoke("request_host_command", { command, reason: "Inspect review" });
+		const results = await Promise.all(
+			[
+				"gh pr view 12 -R org/repo --comments",
+				"gh pr checks 12 --repo org/repo --json name,state",
+				"gh pr diff 12 -R org/repo --name-only",
+				"gh run view 123 -R org/repo --log-failed",
+				"gh pr list -R org/repo",
+			].map(run),
+		);
+		for (const result of results)
+			assert.notEqual(result.isError, true, result.content[0].text);
+		assert.equal(pi.prompts.length, 1);
+		assert.deepEqual(pi.prompts[0].options, [
+			"Run on host once",
+			"Deny",
+			grant,
+			"Show details",
+		]);
+		choice = "Deny";
+		for (const command of [
+			"gh pr create -R org/repo",
+			"gh api repos/org/repo",
+			"gh pr view 12 -R org/other",
+			"gh pr view 12",
+			"gh pr view 12 -R org/repo --web",
+			"gh pr view 12 -R org/repo --repo=x/y",
+			"gh pr view 12 -R org/repo --template bad",
+			"gh pr view https://github.com/x/y/pull/7 -R org/repo",
+			"gh pr view 12 -R org/repo --unknown",
+			"gh pr checks 1 -R org/repo --watch",
+		]) {
+			assert.equal((await run(command)).isError, true, command);
+			assert.ok(!pi.prompts.at(-1)?.options.includes(grant), command);
+		}
+		fs.renameSync(path.join(bin, "git"), path.join(bin, "gh"));
+		assert.equal((await run("gh pr view 12 -R org/repo")).isError, true);
+		assert.equal(pi.exec.mock.calls.length, 5);
+	});
+	test("a batch cannot mix checkout revisions when collecting the commands", async () => {
+		identity("b".repeat(40));
+		const dir = { directory: cwd, device: 1n, inode: 2n };
+		vi.mocked(checkoutIdentity).mockReturnValueOnce({
+			head: "a".repeat(40),
+			working: dir,
+			checkout: dir,
+		});
+		const pi = extension(true, async () => "Run batch once", cwd);
+		const result = await pi.invoke("request_host_command", batch);
+		assert.equal(result.isError, true);
+		assert.equal(pi.prompts.length, 0);
+		assert.equal(pi.exec.mock.calls.length, 0);
+	});
+	test("session grants never survive shutdown or authorize a batch", async () => {
+		identity();
+		let choice = "Allow GitHub reads for org/repo this session";
+		const pi = extension(true, async () => choice, cwd);
+		const input = { ...request, command: "gh pr view 12 -R org/repo" };
+		await pi.invoke("request_host_command", input);
+		choice = "Deny";
+		await pi.invoke("request_host_command", {
+			...input,
+			thenCommands: [request.command],
+		});
+		await pi.shutdown("quit");
+		await pi.invoke("request_host_command", input);
+		assert.equal(pi.prompts.length, 3);
+		assert.equal(pi.exec.mock.calls.length, 1);
+	});
+	test("rejects implicit shells, substitutions and misleading prompts", async () => {
+		identity();
+		const pi = extension(true, async () => "Run on host once", cwd);
+		for (const command of [
+			"git status && git push",
+			"git push $(echo origin)",
+			"git status >log",
+			"git push\nwhoami",
+			"git push '\\u001b'",
+			"gh pr 'bad\u202e'",
+		]) {
+			assert.equal(
+				(await pi.invoke("request_host_command", { ...request, command }))
+					.isError,
+				true,
+			);
+		}
+		assert.equal(pi.prompts.length, 0);
+		assert.equal(pi.exec.mock.calls.length, 0);
+	});
 });
 
 test.skipIf(process.platform !== "darwin").each([undefined, "0"])(
@@ -974,6 +1433,208 @@ require("node:net").createConnection(1,"127.0.0.1").on("error", error => assert.
 			assert.equal(result.isError, true);
 			assert.match(result.content[0].text, /changed/i);
 			assert.equal(fs.existsSync(artifact), false);
+		});
+
+		test("session reads require fresh consent and only share visible text from the requested ID", async () => {
+			const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "session-read-"));
+			temporaryDirectories.push(cwd);
+			const agentDir = path.join(cwd, "agent");
+			vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+			const sessions = path.join(agentDir, "sessions", "--other-project--");
+			fs.mkdirSync(sessions, { recursive: true });
+			const sessionId = "12345678-1234-4321-8123-123456789abc";
+			const file = path.join(sessions, `2026-01-01_${sessionId}.jsonl`);
+			fs.writeFileSync(
+				file,
+				[
+					{ type: "session", version: 3, id: sessionId, cwd },
+					{
+						type: "message",
+						message: { role: "user", content: "private prompt" },
+					},
+					{
+						type: "message",
+						message: {
+							role: "assistant",
+							content: [
+								{ type: "thinking", thinking: "never-share" },
+								{
+									type: "text",
+									text: "visible reply",
+									textSignature: "never-share",
+								},
+								{
+									type: "toolCall",
+									name: "bash",
+									arguments: { command: "git status" },
+								},
+							],
+						},
+					},
+					{
+						type: "message",
+						message: {
+							role: "bashExecution",
+							excludeFromContext: true,
+							command: "never-share",
+							output: "never-share",
+						},
+					},
+					{ type: "custom", data: "never-share" },
+					{
+						type: "message",
+						message: { role: "user", content: "x".repeat(26000) },
+					},
+					{
+						type: "message",
+						message: {
+							role: "toolResult",
+							toolName: "bash",
+							isError: true,
+							content: [{ type: "text", text: "EPERM: private filename" }],
+						},
+					},
+					{
+						type: "message",
+						message: {
+							role: "bashExecution",
+							command: "private command",
+							output: "fatal: error reading .git",
+							exitCode: 128,
+						},
+					},
+				]
+					.map((entry) => JSON.stringify(entry))
+					.join("\n"),
+			);
+			const denied = extension(true, async () => "Deny", cwd);
+			assert.equal(
+				(await denied.invoke("read_session", { sessionId })).isError,
+				true,
+			);
+			assert.equal(denied.prompts.length, 1);
+			assert.ok(denied.prompts[0].message.includes(sessionId));
+			const noUI = extension(false, undefined, cwd);
+			assert.equal(
+				(await noUI.invoke("read_session", { sessionId })).isError,
+				true,
+			);
+			const pi = extension(true, async () => "Allow once", cwd);
+			assert.equal(
+				(await pi.invoke("read_session", { sessionId: "../auth.json" }))
+					.isError,
+				true,
+			);
+			assert.equal(pi.prompts.length, 0);
+			const result = await pi.invoke("read_session", { sessionId });
+			assert.notEqual(result.isError, true, result.content[0].text);
+			assert.match(result.content[0].text, /EPERM/);
+			assert.match(result.content[0].text, /128/);
+			assert.match(result.content[0].text, /private filename/);
+			assert.match(result.content[0].text, /private command/);
+			assert.doesNotMatch(result.content[0].text, /private prompt|never-share/);
+			assert.match(pi.prompts[0].message, /conversation/i);
+			const earlier = await pi.invoke("read_session", {
+				sessionId,
+				offset: 20000,
+			});
+			assert.match(earlier.content[0].text, /private prompt/);
+			assert.match(earlier.content[0].text, /visible reply/);
+			assert.match(earlier.content[0].text, /git status/);
+			assert.doesNotMatch(earlier.content[0].text, /never-share/);
+			assert.equal(pi.prompts.length, 2);
+			assert.equal(
+				(await pi.invoke("read_session", { sessionId, offset: -1 })).isError,
+				true,
+			);
+			const changed = extension(
+				true,
+				async () => {
+					await changed.shutdown("quit");
+					return "Allow once";
+				},
+				cwd,
+			);
+			assert.equal(
+				(await changed.invoke("read_session", { sessionId })).isError,
+				true,
+			);
+			fs.writeFileSync(file, JSON.stringify({ type: "session", id: "wrong" }));
+			assert.equal(
+				(await pi.invoke("read_session", { sessionId })).isError,
+				true,
+			);
+			fs.renameSync(file, file + ".other");
+			fs.symlinkSync(file + ".other", file);
+			assert.equal(
+				(await pi.invoke("read_session", { sessionId })).isError,
+				true,
+			);
+			assert.equal(pi.prompts.length, 4);
+		});
+
+		test("read-only profile prevents subprocess writes to the checkout while preserving scratch", async () => {
+			const { cwd } = checkout();
+			const agentDir = project();
+			vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+			fs.writeFileSync(
+				path.join(agentDir, "execution-policy.json"),
+				JSON.stringify({ profile: "read-only" }),
+			);
+			fs.writeFileSync(
+				path.join(cwd, "readonly.cjs"),
+				`
+const fs=require("node:fs");
+require("node:assert/strict").throws(()=>fs.writeFileSync("out","data"),{code:"EPERM"});
+fs.writeFileSync(process.env.PI_SANDBOX_SCRATCH+"/out","data");
+`,
+			);
+			const result = await extension(false, undefined, cwd).invoke("bash", {
+				command: "node readonly.cjs",
+			});
+			assert.notEqual(result.isError, true, result.content[0].text);
+		});
+		test("host command requests honor explicit denies before and after the prompt", async () => {
+			const { cwd, root } = committedCheckout();
+			fs.writeFileSync(
+				path.join(root, ".pi", "permissions.json"),
+				JSON.stringify({
+					permissions: {
+						allow: ["Bash(*)"],
+						deny: ["Bash(git push origin blocked)"],
+					},
+				}),
+			);
+			const pi = extension(
+				true,
+				async () => {
+					fs.writeFileSync(
+						path.join(root, ".pi", "permissions.local.json"),
+						JSON.stringify({ permissions: { deny: ["Bash(git push *)"] } }),
+					);
+					return "Run on host once";
+				},
+				cwd,
+			);
+			const deniedBatch = await pi.invoke("request_host_command", {
+				command: "git status",
+				thenCommands: ["git push origin blocked"],
+				reason: "Check every step before starting",
+			});
+			assert.match(deniedBatch.content[0].text, /deny rule/i);
+			assert.equal(pi.prompts.length, 0);
+			for (const command of [
+				"git push origin blocked",
+				"git push origin feature",
+			]) {
+				const result = await pi.invoke("request_host_command", {
+					command,
+					reason: "test deny",
+				});
+				assert.match(result.content[0].text, /deny rule/i);
+			}
+			assert.equal(pi.prompts.length, 1);
+			assert.equal(pi.exec.mock.calls.length, 0);
 		});
 
 		test("nested background start and restart stay sandboxed", async () => {

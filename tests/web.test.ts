@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { once } from "node:events";
-import { readFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 import type {
 	ExecResult,
@@ -11,8 +12,14 @@ import type {
 	ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { Value } from "typebox/value";
-import { afterEach, test, vi } from "vitest";
+import { afterEach, beforeEach, test, vi } from "vitest";
+import { projectSandboxEnabled } from "../extensions/project-sandbox.ts";
 import webExtension, { registerWebTools } from "../extensions/web.ts";
+
+vi.mock("../extensions/project-sandbox.ts", { spy: true });
+beforeEach(() => {
+	vi.mocked(projectSandboxEnabled).mockReturnValue(false);
+});
 
 const success: ExecResult = {
 	stdout: "",
@@ -400,6 +407,43 @@ test("web_search propagates in-flight cancellation to its HTTP request", async (
 		setup().call("web_search", { query: "news" }, controller.signal),
 		/abort/i,
 	);
+});
+
+test("configured HTTPS reads use exact hosts and cannot follow redirects", async () => {
+	vi.mocked(projectSandboxEnabled).mockReturnValue(true);
+	const agentDir = await mkdtemp(tmpdir() + "/web-policy-");
+	try {
+		vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+		await writeFile(
+			agentDir + "/execution-policy.json",
+			JSON.stringify({ httpsHosts: ["docs.example.com"] }),
+		);
+		const exec = vi.fn().mockResolvedValue(success);
+		const extension = setup({ exec });
+		for (const url of [
+			"https://docs.example.com.attacker.test",
+			"https://user@docs.example.com",
+			"http://docs.example.com",
+			"https://docs.example.com:8443",
+		]) {
+			await assert.rejects(extension.call("web_fetch", { url }), /policy/i);
+		}
+		await extension.call("web_fetch", { url: "https://docs.example.com/help" });
+		assert.equal(exec.mock.calls.length, 1);
+		const [exe, args] = exec.mock.calls[0];
+		assert.equal(exe, "/usr/bin/curl");
+		assert.ok(!args.includes("--location"));
+		assert.equal(args[args.indexOf("--proto") + 1], "=https");
+		await writeFile(agentDir + "/execution-policy.json", "{}");
+		await assert.rejects(
+			extension.call("web_fetch", { url: "https://docs.example.com/help" }),
+			/policy/i,
+		);
+		assert.equal(exec.mock.calls.length, 1);
+	} finally {
+		vi.unstubAllEnvs();
+		await rm(agentDir, { recursive: true, force: true });
+	}
 });
 
 test("web_fetch follows redirects and returns an unmodified body using real curl", async () => {

@@ -3043,6 +3043,19 @@ function suggestedRule(command: string): string {
 
 // Run only in the interruptible worker. All shell parsing and rule matching
 // stays behind this boundary, including the work used to prepare approval UI.
+export function prefixDecision(
+	rules: BashPermissionRequest["executionRules"],
+	words: string[],
+) {
+	let decision: "allow" | "prompt" | undefined;
+	for (const rule of rules ?? []) {
+		if (!rule.prefix.every((token, i) => token === words[i])) continue;
+		if (rule.decision === "forbidden") return "forbidden";
+		if (!decision || rule.decision === "prompt") decision = rule.decision;
+	}
+	return decision;
+}
+
 export function evaluateBashPermissions({
 	command,
 	cwd,
@@ -3050,6 +3063,7 @@ export function evaluateBashPermissions({
 	denyRules,
 	sessionRules,
 	sandbox,
+	executionRules,
 }: BashPermissionRequest): BashPermissionResult {
 	let commands = splitShellCommands(command);
 	const denyCandidates = commands?.length ? commands : [command];
@@ -3080,14 +3094,28 @@ export function evaluateBashPermissions({
 		}),
 	);
 	if (deniedRule) return { deniedRule, commands: [] };
+	const decisions = new Map<string, ReturnType<typeof prefixDecision>>();
+	if (sandbox && executionRules?.length) {
+		for (const candidate of denyCandidates) {
+			const words = evaluatedShellWords(
+				parseOutputRedirections(candidate)?.command ?? candidate,
+			);
+			const decision = prefixDecision(executionRules, words);
+			if (decision === "forbidden")
+				return { deniedRule: "forbidden by execution policy", commands: [] };
+			decisions.set(candidate, decision);
+		}
+	}
 	return {
 		commands: commandCandidates.map((candidate) => {
+			const decision = decisions.get(candidate);
 			const needsApproval =
-				sandbox &&
-				commands !== undefined &&
-				requiresSandboxApproval(
-					parseOutputRedirections(candidate)?.command ?? candidate,
-				);
+				decision === "prompt" ||
+				(sandbox &&
+					commands !== undefined &&
+					requiresSandboxApproval(
+						parseOutputRedirections(candidate)?.command ?? candidate,
+					));
 			const allowed =
 				!needsApproval &&
 				commands !== undefined &&
@@ -3106,14 +3134,19 @@ export function evaluateBashPermissions({
 				};
 			}
 			const parsed = parsedSimpleShellCommand(candidate, cwd);
+			const eligible =
+				!needsApproval &&
+				parsed !== undefined &&
+				!isBlockedCommand(parsed.command, cwd);
 			return {
 				command: candidate,
-				allowed,
+				allowed:
+					decision === "allow" &&
+					eligible &&
+					commands !== undefined &&
+					literalSimpleCommandWords(candidate) !== undefined,
 				parsedCommand: parsed?.command,
-				sessionApprovable:
-					!needsApproval &&
-					parsed !== undefined &&
-					!isBlockedCommand(parsed.command, cwd),
+				sessionApprovable: eligible,
 				defaultRule: suggestedRule(parsed?.command ?? candidate),
 			};
 		}),
