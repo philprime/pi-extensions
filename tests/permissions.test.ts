@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
+import { evaluateBashPermissions } from "../extensions/bash-permission-parser.ts";
 import permissionsExtension from "../extensions/permissions.ts";
 import { projectSandboxEnabled } from "../extensions/project-sandbox.ts";
 
@@ -131,6 +132,37 @@ afterEach(() => {
 	for (const directory of temporaryDirectories.splice(0)) {
 		fs.rmSync(directory, { recursive: true, force: true });
 	}
+});
+
+test("policy prefix rules preserve deny precedence, compound stages and risky command guards", () => {
+	const check = (command: string) =>
+		evaluateBashPermissions({
+			command,
+			cwd: process.cwd(),
+			sandbox: true,
+			allowRules: ["*"],
+			denyRules: ["echo forbidden"],
+			sessionRules: [],
+			executionRules: [
+				{ prefix: ["git"], decision: "allow" },
+				{ prefix: ["git", "push"], decision: "forbidden" },
+				{ prefix: ["echo"], decision: "prompt" },
+				{ prefix: ["rm"], decision: "allow" },
+			],
+		});
+	assert.ok(check("echo hi | git 'push' origin main").deniedRule);
+	assert.ok(check("echo forbidden").deniedRule);
+	assert.equal(check("git status").commands[0].allowed, true);
+	assert.equal(check("echo hi").commands[0].allowed, false);
+	assert.equal(check("echo hi").commands[0].sessionApprovable, false);
+	assert.equal(check("rm file").commands[0].allowed, false);
+	assert.equal(check("echo $(echo hi)").commands[0].allowed, false);
+});
+test("manual ! and !! use Pi's own shell, not the agent sandbox", () => {
+	vi.mocked(projectSandboxEnabled).mockReturnValue(true);
+	const handlers = createHandlers();
+	assert.equal(handlers.has("user_bash"), false);
+	assert.ok(handlers.has("tool_call"));
 });
 
 test("the sandbox permits the fixer coordinator without allowing unconfined tools", async () => {

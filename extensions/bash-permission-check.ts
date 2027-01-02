@@ -1,4 +1,5 @@
 import { Worker } from "node:worker_threads";
+import type { ExecutionRule } from "./lib/execution-policy.ts";
 
 export type BashPermissionRequest = {
 	command: string;
@@ -7,6 +8,7 @@ export type BashPermissionRequest = {
 	denyRules: string[];
 	sessionRules: string[];
 	sandbox?: boolean;
+	executionRules?: ExecutionRule[];
 };
 
 export type BashPermissionResult = {

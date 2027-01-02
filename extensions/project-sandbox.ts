@@ -9,6 +9,7 @@ import {
 	createLocalBashOperations,
 	getAgentDir,
 } from "@earendil-works/pi-coding-agent";
+import { executionPolicy } from "./lib/execution-policy.ts";
 import {
 	gitInspection,
 	gitInspectionPaths,
@@ -186,6 +187,33 @@ function projectGit(): string {
 	);
 }
 
+// Treat the local origin only as a selector, never as authorization. The
+// resulting owner/name must still pass the personal policy or an explicit prompt.
+export function githubOrigin(cwd: string): string | undefined {
+	try {
+		const url = execFileSync(
+			projectGit(),
+			["config", "--local", "--no-includes", "--get", "remote.origin.url"],
+			{
+				cwd,
+				encoding: "utf8",
+				stdio: ["ignore", "pipe", "ignore"],
+				timeout: 2000,
+				env: {
+					PATH: systemPath,
+					GIT_CONFIG_GLOBAL: "/dev/null",
+					GIT_CONFIG_NOSYSTEM: "1",
+				},
+			},
+		).trim();
+		return /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([a-zA-Z0-9-]+\/[a-zA-Z0-9_.-]+?)(?:\.git)?$/.exec(
+			url,
+		)?.[1];
+	} catch {
+		return;
+	}
+}
+
 function configuredToolchains(): string[] {
 	const setting = process.env.PI_PROJECT_SANDBOX_TOOLCHAINS;
 	if (!setting) return [];
@@ -216,6 +244,8 @@ function directoryIdentity(directory: string) {
 // Snapshot the destination before prompting, then compare again at launch.
 // A path alone would let a replacement directory inherit the user's consent.
 export function outputScope(command: string, cwd: string, requested: string) {
+	if (executionPolicy().profile === "read-only")
+		throw new Error("Output grants disabled by read-only profile.");
 	const root = sandboxCheckout(cwd);
 	if (!path.isAbsolute(requested) || protectedPath.test(requested))
 		throw new Error("Specify an absolute, unprotected output directory.");
@@ -233,6 +263,15 @@ export function outputScope(command: string, cwd: string, requested: string) {
 		);
 	if (gitInspection(command, cwd))
 		throw new Error("Git inspection is read-only.");
+	return {
+		command,
+		requested,
+		output: directoryIdentity(directory),
+		...checkoutIdentity(cwd, root),
+	};
+}
+
+export function checkoutIdentity(cwd: string, root = sandboxCheckout(cwd)) {
 	const head = execFileSync(
 		projectGit(),
 		["rev-parse", "--revs-only", "HEAD"],
@@ -250,12 +289,9 @@ export function outputScope(command: string, cwd: string, requested: string) {
 		},
 	).trim();
 	return {
-		command,
-		requested,
 		head,
 		checkout: directoryIdentity(root),
 		working: directoryIdentity(fs.realpathSync(cwd)),
-		output: directoryIdentity(directory),
 	};
 }
 
@@ -280,6 +316,7 @@ export function sandboxLaunch(
 		throw new Error(
 			"Command, checkout or output directory changed during approval.",
 		);
+	const readOnly = executionPolicy().profile === "read-only";
 	const scratch = scratchFor(root);
 	const inspection = gitInspection(command, cwd);
 	const git = projectGit();
@@ -309,7 +346,7 @@ export function sandboxLaunch(
 		"(deny signal)",
 		"(deny file-write*)",
 		// Inspections with Git metadata access remain read-only in the checkout.
-		`(allow file-write* ${inspection ? "" : subpath(root)} ${subpath(scratch)} ${literal("/dev/null")})`,
+		`(allow file-write* ${inspection || readOnly ? "" : subpath(root)} ${subpath(scratch)} ${literal("/dev/null")})`,
 		...(grant
 			? [
 					`(allow file-write* ${subpath(grant.output.directory)})`,
@@ -411,6 +448,8 @@ export function sandboxFilePath(
 	input: unknown,
 	operation: "read" | "edit" | "write",
 ): string {
+	if (operation !== "read" && executionPolicy().profile === "read-only")
+		throw new Error("File writes disabled by read-only profile.");
 	const root = sandboxCheckout(cwd);
 	if (typeof input !== "string" || !input)
 		throw new Error("A project file path is required.");
